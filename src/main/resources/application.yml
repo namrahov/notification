@@ -71,6 +71,12 @@ notification:
       simulated-email:
         requests-per-second: ${EMAIL_REQUESTS_PER_SECOND:5000}
         burst-capacity: ${EMAIL_BURST_CAPACITY:100}
+      simulated-email-backup:
+        requests-per-second: ${EMAIL_BACKUP_REQUESTS_PER_SECOND:5000}
+        burst-capacity: ${EMAIL_BACKUP_BURST_CAPACITY:100}
       simulated-sms:
         requests-per-second: ${SMS_REQUESTS_PER_SECOND:5000}
         burst-capacity: ${SMS_BURST_CAPACITY:100}
+      simulated-sms-backup:
+        requests-per-second: ${SMS_BACKUP_REQUESTS_PER_SECOND:5000}
+        burst-capacity: ${SMS_BACKUP_BURST_CAPACITY:100}

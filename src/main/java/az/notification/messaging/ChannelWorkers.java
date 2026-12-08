@@ -6,6 +6,8 @@ import az.notification.delivery.DeliveryJob;
 import az.notification.delivery.DeliveryProcessing;
 import az.notification.delivery.NotificationType;
 import az.notification.provider.ProviderCircuitBreakers;
+import az.notification.provider.ProviderLookup;
+import az.notification.provider.ProviderNonAcceptanceException;
 import az.notification.provider.ProviderRateLimitedException;
 import az.notification.provider.ProviderRejectedException;
 import az.notification.provider.SimulatedProvider;
@@ -15,8 +17,10 @@ import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
+import java.util.Optional;
 
-import static az.notification.ratelimit.RateLimitProperties.SMS_PROVIDER;
+import static az.notification.provider.ProviderRoutes.EMAIL_PRIMARY;
+import static az.notification.provider.ProviderRoutes.SMS_PRIMARY;
 
 @Component
 public class ChannelWorkers {
@@ -40,25 +44,30 @@ public class ChannelWorkers {
 
     @KafkaListener(id = "notification-email-worker", topics = Topics.EMAIL)
     public void sendEmail(String deliveryId) {
-        deliver(DeliveryJob.parse(deliveryId), Channel.EMAIL, NotificationType.ORDER_CREATED, "simulated-email");
+        deliver(DeliveryJob.parse(deliveryId), Channel.EMAIL, NotificationType.ORDER_CREATED, EMAIL_PRIMARY);
     }
 
     @KafkaListener(id = "notification-sms-worker", topics = Topics.SMS)
     public void sendSms(String deliveryId) {
-        deliver(DeliveryJob.parse(deliveryId), Channel.SMS, NotificationType.ORDER_CREATED, SMS_PROVIDER);
+        deliver(DeliveryJob.parse(deliveryId), Channel.SMS, NotificationType.ORDER_CREATED, SMS_PRIMARY);
     }
 
     @KafkaListener(id = "notification-sms-otp-worker", topics = Topics.SMS_OTP)
     public void sendSmsOtp(String deliveryId) {
-        deliver(DeliveryJob.parse(deliveryId), Channel.SMS, NotificationType.OTP, SMS_PROVIDER);
+        deliver(DeliveryJob.parse(deliveryId), Channel.SMS, NotificationType.OTP, SMS_PRIMARY);
     }
 
     @KafkaListener(id = "notification-sms-marketing-worker", topics = Topics.SMS_MARKETING)
     public void sendSmsMarketing(String deliveryId) {
-        deliver(DeliveryJob.parse(deliveryId), Channel.SMS, NotificationType.MARKETING, SMS_PROVIDER);
+        deliver(DeliveryJob.parse(deliveryId), Channel.SMS, NotificationType.MARKETING, SMS_PRIMARY);
     }
 
-    private void deliver(DeliveryJob job, Channel channel, NotificationType type, String providerId) {
+    private void deliver(DeliveryJob job, Channel channel, NotificationType type, String primaryProvider) {
+        Optional<String> selected = processing.providerFor(job, channel, type, primaryProvider);
+        if (selected.isEmpty()) {
+            return;
+        }
+        String providerId = selected.get();
         try {
             circuits.forProvider(providerId).executeRunnable(() -> {
                 var call = processing.claim(job, channel, type, providerId).orElseThrow(SkippedJob::new);
@@ -73,28 +82,37 @@ public class ChannelWorkers {
 
     private void sendOrReconcile(DeliveryJob job, DeliveryProcessing.ProviderCall call) {
         if (call.reconcile()) {
-            String previousAcceptance;
-            try {
-                previousAcceptance = provider.findAcceptance(call.providerId(), call.idempotencyKey()).orElse(null);
-            } catch (RuntimeException failure) {
-                recordFailure(job, call, failure);
-                return;
-            }
-            if (previousAcceptance != null) {
-                processing.accepted(job, call.attemptNumber(), previousAcceptance);
-                return;
-            }
-            call = processing.retryAfterLookup(job, call.attemptNumber()).orElseThrow(SkippedJob::new);
+            reconcile(job, call);
+            return;
         }
 
         String messageId;
         try {
             messageId = provider.send(call.providerId(), call.idempotencyKey());
+        } catch (ProviderNonAcceptanceException rejected) {
+            processing.confirmedNonAcceptance(job, call.attemptNumber());
+            return;
         } catch (RuntimeException failure) {
             recordFailure(job, call, failure);
             return;
         }
         processing.accepted(job, call.attemptNumber(), messageId);
+    }
+
+    private void reconcile(DeliveryJob job, DeliveryProcessing.ProviderCall call) {
+        ProviderLookup result;
+        try {
+            result = provider.findAcceptance(call.providerId(), call.idempotencyKey());
+        } catch (RuntimeException failure) {
+            recordFailure(job, call, failure);
+            return;
+        }
+        switch (result) {
+            case ProviderLookup.Accepted accepted -> processing.accepted(job, call.attemptNumber(), accepted.messageId());
+            case ProviderLookup.NotAccepted ignored -> processing.confirmedNonAcceptance(job, call.attemptNumber());
+            case ProviderLookup.Unknown ignored -> processing.recordFailure(job, call.attemptNumber(),
+                    DeliveryFailure.OUTCOME_UNKNOWN, Duration.ZERO);
+        }
     }
 
     private void recordFailure(DeliveryJob job, DeliveryProcessing.ProviderCall call, RuntimeException failure) {

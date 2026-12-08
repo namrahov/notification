@@ -7,6 +7,8 @@ import az.notification.delivery.DeliveryPlanning;
 import az.notification.delivery.DeliveryProcessing;
 import az.notification.delivery.NotificationType;
 import az.notification.messaging.Topics;
+import az.notification.provider.ProviderLookup;
+import az.notification.provider.ProviderNonAcceptanceException;
 import az.notification.provider.ProviderRateLimitedException;
 import az.notification.provider.ProviderRejectedException;
 import az.notification.provider.SimulatedProvider;
@@ -45,9 +47,13 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
-import static az.notification.ratelimit.RateLimitProperties.SMS_PROVIDER;
+import static az.notification.provider.ProviderRoutes.EMAIL_BACKUP;
+import static az.notification.provider.ProviderRoutes.EMAIL_PRIMARY;
+import static az.notification.provider.ProviderRoutes.SMS_BACKUP;
+import static az.notification.provider.ProviderRoutes.SMS_PRIMARY;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 @Testcontainers
@@ -134,7 +140,8 @@ class NotificationFlowIT {
                     SELECT provider_message_id FROM notification_attempts WHERE delivery_id = :deliveryId
                     """).param("deliveryId", deliveryId).query(String.class).list()).containsExactly(providerMessageId);
             assertThat(jdbc.sql("""
-                    SELECT COUNT(*) FROM simulated_provider_acceptances WHERE request_idempotency_key = :deliveryId
+                    SELECT COUNT(*) FROM simulated_provider_requests
+                    WHERE request_idempotency_key = :deliveryId AND outcome = 'ACCEPTED'
                     """).param("deliveryId", deliveryId).query(Integer.class).single()).isEqualTo(1);
         });
     }
@@ -147,7 +154,7 @@ class NotificationFlowIT {
     @Test
     void concurrentWorkersShareOneBucketAndProviderCooldown() throws Exception {
         var policy = new RateLimitProperties(Map.of("shared", new RateLimitProperties.Quota(1, 5),
-                "other", new RateLimitProperties.Quota(1, 1), SMS_PROVIDER, new RateLimitProperties.Quota(2, 2)), 50);
+                "other", new RateLimitProperties.Quota(1, 1), SMS_PRIMARY, new RateLimitProperties.Quota(2, 2)), 50);
         var first = new ProviderRateLimiter(redis, policy, metrics);
         var second = new ProviderRateLimiter(redis, policy, metrics);
         var calls = new ArrayList<Callable<Boolean>>();
@@ -241,19 +248,19 @@ class NotificationFlowIT {
 
     @Test
     void marketingAndOrderSmsShareCapacityWithoutUsingOtpReservation() {
-        var policy = new RateLimitProperties(Map.of(SMS_PROVIDER, new RateLimitProperties.Quota(2, 2)), 50);
+        var policy = new RateLimitProperties(Map.of(SMS_PRIMARY, new RateLimitProperties.Quota(2, 2)), 50);
         var limiter = new ProviderRateLimiter(redis, policy, metrics);
-        String providerBucket = "notification:provider-quota:" + SMS_PROVIDER;
+        String providerBucket = "notification:provider-quota:" + SMS_PRIMARY;
         redis.delete(providerBucket);
         try {
-            limiter.requirePermit(SMS_PROVIDER, NotificationType.MARKETING);
-            assertThatThrownBy(() -> limiter.requirePermit(SMS_PROVIDER, NotificationType.ORDER_CREATED))
+            limiter.requirePermit(SMS_PRIMARY, NotificationType.MARKETING);
+            assertThatThrownBy(() -> limiter.requirePermit(SMS_PRIMARY, NotificationType.ORDER_CREATED))
                     .isInstanceOf(RateLimitDeferredException.class);
-            limiter.requirePermit(SMS_PROVIDER, NotificationType.OTP);
+            limiter.requirePermit(SMS_PRIMARY, NotificationType.OTP);
 
-            limiter.defer(SMS_PROVIDER, Duration.ofSeconds(3));
+            limiter.defer(SMS_PRIMARY, Duration.ofSeconds(3));
             for (NotificationType type : NotificationType.values()) {
-                assertThatThrownBy(() -> limiter.requirePermit(SMS_PROVIDER, type))
+                assertThatThrownBy(() -> limiter.requirePermit(SMS_PRIMARY, type))
                         .isInstanceOf(RateLimitDeferredException.class);
             }
         } finally {
@@ -273,7 +280,35 @@ class NotificationFlowIT {
 
         await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(status(id)).isEqualTo("ACCEPTED"));
         verify(provider).send("simulated-email", id);
+        verify(provider, never()).send(EMAIL_BACKUP, id);
         assertThat(attemptStatuses(id)).containsExactly("ACCEPTED");
+        assertThat(provider.confirmNonAcceptance(EMAIL_PRIMARY, id)).isInstanceOf(ProviderLookup.Accepted.class);
+    }
+
+    @Test
+    void backupSendsOnlyAfterPrimaryConfirmsNonAcceptance() throws Exception {
+        UUID id = planning.planSms(UUID.randomUUID(), 109, NotificationType.OTP).getFirst().deliveryId();
+        doThrow(new IllegalStateException("Lost primary response")).doCallRealMethod().when(provider).send(SMS_PRIMARY, id);
+
+        kafka.send(Topics.SMS_OTP, id.toString(), id.toString()).get(15, TimeUnit.SECONDS);
+
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(jdbc.sql("""
+                SELECT retry_count FROM notification_deliveries WHERE id = :id
+                """).param("id", id).query(Integer.class).single()).isGreaterThanOrEqualTo(2));
+        assertThat(attemptStatuses(id)).containsExactly("UNKNOWN");
+        verify(provider).send(SMS_PRIMARY, id);
+        verify(provider, never()).send(SMS_BACKUP, id);
+
+        assertThat(provider.confirmNonAcceptance(SMS_PRIMARY, id)).isInstanceOf(ProviderLookup.NotAccepted.class);
+
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(status(id)).isEqualTo("ACCEPTED"));
+        assertThat(jdbc.sql("""
+                SELECT provider_id || ':' || status FROM notification_attempts WHERE delivery_id = :id ORDER BY attempt_number
+                """).param("id", id).query(String.class).list())
+                .containsExactly(SMS_PRIMARY + ":NOT_ACCEPTED", SMS_BACKUP + ":ACCEPTED");
+        verify(provider).send(SMS_BACKUP, id);
+        assertThatThrownBy(() -> provider.send(SMS_PRIMARY, id)).isInstanceOf(ProviderNonAcceptanceException.class);
+        assertThat(provider.findAcceptance(SMS_PRIMARY, id)).isInstanceOf(ProviderLookup.NotAccepted.class);
     }
 
     @Test

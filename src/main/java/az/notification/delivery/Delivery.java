@@ -24,6 +24,7 @@ public class Delivery {
     @Enumerated(EnumType.STRING)
     private DeliveryStatus status;
     private int attemptCount;
+    private String activeProviderId;
     private Instant createdAt;
     private Instant updatedAt;
     private Instant nextAttemptAt;
@@ -54,6 +55,14 @@ public class Delivery {
 
     int attemptCount() {
         return attemptCount;
+    }
+
+    String activeProviderId() {
+        return activeProviderId;
+    }
+
+    void selectProvider(String providerId) {
+        activeProviderId = providerId;
     }
 
     Instant createdAt() {

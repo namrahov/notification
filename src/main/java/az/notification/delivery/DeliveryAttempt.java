@@ -71,7 +71,12 @@ public class DeliveryAttempt {
         return status == AttemptStatus.PROCESSING || status == AttemptStatus.UNKNOWN;
     }
 
+    void markNotAccepted(Instant now) {
+        status = AttemptStatus.NOT_ACCEPTED;
+        updatedAt = now;
+    }
+
     private enum AttemptStatus {
-        PROCESSING, UNKNOWN, ACCEPTED, RATE_LIMITED, REJECTED
+        PROCESSING, UNKNOWN, ACCEPTED, RATE_LIMITED, REJECTED, NOT_ACCEPTED
     }
 }
