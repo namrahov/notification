@@ -91,8 +91,11 @@ Each request topic and job topic has its own consumer group. `SMS_OTP_SHARE_PERC
 reserved for OTP (60 by default). The two buckets always add up to the configured SMS rate and burst budget.
 An SMS provider 429 applies one shared cooldown to both buckets.
 
-An explicit enabled `('MARKETING', 'SMS')` preference is required before publishing a marketing job. OTP uses
-its own preference and defaults to enabled. The simulated provider records acceptance of each request.
+An explicit enabled `('MARKETING', 'SMS')` preference is required both when planning a marketing job and when
+handing it to a provider. To opt out, set `enabled = FALSE` for that preference. A queued marketing job that
+reaches its worker after the opt-out becomes `SUPPRESSED` without a send attempt. The worker locks the
+preference row during provider handoff to order concurrent opt-outs and sends. A request accepted before the
+opt-out can still be reconciled. OTP uses its own preference and defaults to enabled.
 
 ## Durable delivery retries
 

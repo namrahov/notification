@@ -4,6 +4,7 @@ import az.notification.delivery.Channel;
 import az.notification.delivery.DeliveryFailure;
 import az.notification.delivery.DeliveryJob;
 import az.notification.delivery.DeliveryProcessing;
+import az.notification.delivery.MarketingConsent;
 import az.notification.delivery.NotificationType;
 import az.notification.delivery.RetryProperties;
 import az.notification.provider.ProviderCircuitBreakers;
@@ -37,7 +38,8 @@ class ChannelWorkersTest {
     private final ProviderRateLimiter limiter = mock(ProviderRateLimiter.class);
     private final ProviderCircuitBreakers circuits = new ProviderCircuitBreakers(
             new RetryProperties(2, 60000, 100, 500, 30000, 1), new SimpleMeterRegistry());
-    private final ChannelWorkers worker = new ChannelWorkers(processing, provider, limiter, circuits);
+    private final ChannelWorkers worker = new ChannelWorkers(processing, provider, limiter, circuits,
+            mock(MarketingConsent.class));
 
     @BeforeEach
     void selectsThePersistedProvider() {
