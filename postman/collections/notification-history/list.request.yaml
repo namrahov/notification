@@ -1,0 +1,17 @@
+$kind: http-request
+name: List active notification history
+url: '{{baseUrl}}/notifications/history?from={{from}}&to={{to}}&limit={{limit}}'
+method: GET
+queryParams:
+  from: '{{from}}'
+  to: '{{to}}'
+  limit: '{{limit}}'
+headers:
+  X-User-Id: '{{userId}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |
+      pm.test("History page returned", () => pm.response.to.have.status(200));
+      pm.test("History contains an item list", () => pm.expect(pm.response.json().items).to.be.an('array'));
+order: 1000

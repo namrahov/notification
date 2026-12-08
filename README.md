@@ -171,6 +171,22 @@ signature. A repeated event has no additional effect. Acknowledged stale events 
 A later complaint can move `DELIVERED` to `COMPLAINED`. A late delivery event preserves `BOUNCED` and
 `COMPLAINED`. The webhook receipt records both applied and ignored authenticated events.
 
+## Notification history
+
+`GET /notifications/history` lists the current user's active deliveries, newest first. Supply `from` (inclusive),
+`to` (exclusive), and `X-User-Id` through the gateway. `limit` defaults to 50 and accepts 1–100. Pass the returned
+`nextCursor` with the same date bounds to continue. See the [OpenAPI contract](postman/specs/notification-history.yaml)
+and the [saved Postman request](postman/collections/notification-history/list.request.yaml).
+
+PostgreSQL projects operational deliveries into `notification_history` in the same transaction. The history table
+has daily UTC partitions and an index on `(user_id, created_at DESC, delivery_id DESC)`. The date range prunes
+partitions, and the cursor resumes from the last `(created_at, delivery_id)` pair.
+
+By default the API serves 90 UTC calendar days, including today. Set `NOTIFICATION_HISTORY_RETENTION_DAYS` to
+change the active window. Maintenance prepares upcoming partitions and detaches older partitions into the
+`notification_archive` schema. Archive data stays in PostgreSQL. Late provider updates still update the archived
+copy. Operational delivery records remain available for retries, duplicate detection, and webhook correlation.
+
 ## Authentication (development)
 
 Same as youtube: the caller's id comes from the `X-User-Id` header (the API-gateway pattern, where the gateway

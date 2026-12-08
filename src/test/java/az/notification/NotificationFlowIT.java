@@ -6,6 +6,8 @@ import az.notification.delivery.DeliveryJob;
 import az.notification.delivery.DeliveryPlanning;
 import az.notification.delivery.DeliveryProcessing;
 import az.notification.delivery.NotificationType;
+import az.notification.history.HistoryMaintenance;
+import az.notification.history.HistoryPage;
 import az.notification.messaging.Topics;
 import az.notification.preference.PreferenceCache;
 import az.notification.provider.ProviderLookup;
@@ -42,6 +44,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.postgresql.PostgreSQLContainer;
+import tools.jackson.databind.json.JsonMapper;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -53,7 +56,11 @@ import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -129,6 +136,10 @@ class NotificationFlowIT {
     private KafkaListenerEndpointRegistry listeners;
     @Autowired
     private PlatformTransactionManager transactions;
+    @Autowired
+    private HistoryMaintenance historyMaintenance;
+    @Autowired
+    private JsonMapper json;
 
     @Test
     void routesEnabledChannelsAndRetainsASuppressedDeliveryOnReplay() throws Exception {
@@ -573,6 +584,101 @@ class NotificationFlowIT {
     private UUID planDelivery(Channel channel, long userId) {
         return planning.plan(UUID.randomUUID(), userId, userId).stream()
                 .filter(job -> job.channel() == channel).findFirst().orElseThrow().deliveryId();
+    }
+
+    @Test
+    void historyPaginatesEqualTimestampsWithinTheCurrentUserAndPrunesOtherDays() throws Exception {
+        long userId = 122;
+        LocalDate day = LocalDate.now(ZoneOffset.UTC).minusDays(2);
+        Instant timestamp = day.atTime(11, 0).toInstant(ZoneOffset.UTC);
+        var deliveriesOnDay = List.of(planOtp(userId), planOtp(userId), planOtp(userId));
+        for (UUID id : deliveriesOnDay) {
+            setHistoryTimestamp(id, timestamp);
+        }
+        setHistoryTimestamp(planOtp(123), timestamp);
+        setHistoryTimestamp(planOtp(userId), timestamp.minus(Duration.ofDays(1)));
+        historyMaintenance.maintain();
+
+        Instant from = day.atStartOfDay().toInstant(ZoneOffset.UTC);
+        Instant to = from.plus(Duration.ofDays(1));
+        var first = historyRequest(userId, from, to, 2, null);
+        assertThat(first.statusCode()).isEqualTo(200);
+        var firstPage = json.readValue(first.body(), HistoryPage.class);
+        var expected = deliveriesOnDay.stream().sorted(Comparator.comparing(UUID::toString).reversed()).toList();
+        assertThat(firstPage.items()).extracting(HistoryPage.Entry::deliveryId).containsExactlyElementsOf(expected.subList(0, 2));
+        assertThat(firstPage.nextCursor()).isNotBlank();
+        var second = historyRequest(userId, from, to, 2, firstPage.nextCursor());
+        assertThat(second.statusCode()).isEqualTo(200);
+        var secondPage = json.readValue(second.body(), HistoryPage.class);
+        assertThat(secondPage.items()).extracting(HistoryPage.Entry::deliveryId).containsExactly(expected.getLast());
+        assertThat(secondPage.nextCursor()).isNull();
+
+        assertThat(historyRequest(null, from, to, 2, null).statusCode()).isEqualTo(401);
+        assertThat(historyRequest(userId, from, to, 2, "not_a_cursor").statusCode()).isEqualTo(400);
+        assertThat(historyRequest(userId, to, from, 2, null).statusCode()).isEqualTo(400);
+        assertThat(jdbc.sql("SELECT tableoid::regclass::text FROM notification_history WHERE delivery_id = :id")
+                .param("id", expected.getFirst()).query(String.class).list()).containsExactly(historyPartition(day));
+        var explain = jdbc.sql("""
+                EXPLAIN (COSTS OFF) SELECT delivery_id FROM notification_history
+                WHERE user_id = :userId AND created_at >= :from AND created_at < :to
+                ORDER BY created_at DESC, delivery_id DESC LIMIT 2
+                """).param("userId", userId).param("from", from.atOffset(ZoneOffset.UTC))
+                .param("to", to.atOffset(ZoneOffset.UTC)).query(String.class).list();
+        assertThat(String.join("\n", explain)).contains(historyPartition(day))
+                .doesNotContain(historyPartition(day.minusDays(1)), "notification_history_default");
+    }
+
+    @Test
+    void historyArchivesAColdPartitionAndRoutesLateWebhookUpdatesToItsArchivedCopy() throws Exception {
+        long userId = 124;
+        UUID id = planDelivery(Channel.EMAIL, userId);
+        String messageId = acceptDelivery(id, Channel.EMAIL, EMAIL_PRIMARY);
+        LocalDate coldDay = LocalDate.now(ZoneOffset.UTC).minusDays(120);
+        Instant from = coldDay.atStartOfDay().toInstant(ZoneOffset.UTC);
+        setHistoryTimestamp(id, from.plus(Duration.ofHours(9)));
+        historyMaintenance.maintain();
+
+        assertThat(jdbc.sql("SELECT COUNT(*) FROM notification_history WHERE delivery_id = :id")
+                .param("id", id).query(Integer.class).single()).isZero();
+        String archived = "notification_archive." + historyPartition(coldDay);
+        assertThat(jdbc.sql("SELECT status FROM " + archived + " WHERE delivery_id = :id")
+                .param("id", id).query(String.class).single()).isEqualTo("ACCEPTED");
+
+        assertThat(signedWebhook(EMAIL_PRIMARY, webhookBody(UUID.randomUUID().toString(), messageId, "DELIVERED"))
+                .statusCode()).isEqualTo(204);
+        assertThat(jdbc.sql("SELECT status FROM " + archived + " WHERE delivery_id = :id")
+                .param("id", id).query(String.class).single()).isEqualTo("DELIVERED");
+        assertThat(jdbc.sql("SELECT COUNT(*) FROM notification_history WHERE delivery_id = :id")
+                .param("id", id).query(Integer.class).single()).isZero();
+
+        var response = historyRequest(userId, from, from.plus(Duration.ofDays(1)), 50, null);
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(json.readValue(response.body(), HistoryPage.class).items()).isEmpty();
+    }
+
+    private UUID planOtp(long userId) {
+        return planning.planSms(UUID.randomUUID(), userId, NotificationType.OTP).getFirst().deliveryId();
+    }
+
+    private void setHistoryTimestamp(UUID id, Instant time) {
+        jdbc.sql("UPDATE notification_deliveries SET created_at = :time WHERE id = :id")
+                .param("time", time.atOffset(ZoneOffset.UTC)).param("id", id).update();
+    }
+
+    private static String historyPartition(LocalDate day) {
+        return "notification_history_" + DateTimeFormatter.BASIC_ISO_DATE.format(day);
+    }
+
+    private HttpResponse<String> historyRequest(Long userId, Instant from, Instant to, int limit, String cursor) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/notifications/history?from="
+                + from + "&to=" + to + "&limit=" + limit + (cursor == null ? "" : "&cursor=" + cursor)))
+                .timeout(Duration.ofSeconds(10)).GET();
+        if (userId != null) {
+            request.header("X-User-Id", userId.toString());
+        }
+        try (var client = HttpClient.newHttpClient()) {
+            return client.send(request.build(), HttpResponse.BodyHandlers.ofString());
+        }
     }
 
     @Test

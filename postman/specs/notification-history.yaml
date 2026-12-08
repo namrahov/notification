@@ -1,0 +1,65 @@
+openapi: 3.1.0
+info:
+  title: Notification history
+  version: 1.0.0
+paths:
+  /notifications/history:
+    get:
+      operationId: listNotificationHistory
+      summary: List the current user's notification history
+      description: Returns active history newest first. Use the same from and to values when continuing with a cursor.
+      security:
+        - gatewayUser: []
+      parameters:
+        - name: from
+          in: query
+          required: true
+          description: Inclusive lower time bound.
+          schema: {type: string, format: date-time}
+        - name: to
+          in: query
+          required: true
+          description: Exclusive upper time bound.
+          schema: {type: string, format: date-time}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+        - name: cursor
+          in: query
+          schema: {type: string, maxLength: 160}
+      responses:
+        '200':
+          description: Active history and an optional continuation cursor.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, nextCursor]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/HistoryEntry'
+                  nextCursor: {type: [string, 'null']}
+        '400':
+          description: Invalid time range, limit, or cursor.
+        '401':
+          description: Missing or invalid gateway user ID.
+components:
+  securitySchemes:
+    gatewayUser:
+      type: apiKey
+      in: header
+      name: X-User-Id
+  schemas:
+    HistoryEntry:
+      type: object
+      required: [deliveryId, orderId, channel, notificationType, status, createdAt, updatedAt]
+      properties:
+        deliveryId: {type: string, format: uuid}
+        orderId: {type: [integer, 'null'], format: int64}
+        channel: {type: string, enum: [PUSH, EMAIL, SMS]}
+        notificationType: {type: string, enum: [ORDER_CREATED, OTP, MARKETING]}
+        status: {type: string}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
