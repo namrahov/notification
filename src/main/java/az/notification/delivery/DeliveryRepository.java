@@ -10,7 +10,8 @@ import java.util.Optional;
 import java.util.UUID;
 
 interface DeliveryRepository extends JpaRepository<Delivery, UUID> {
-    List<Delivery> findAllByEventIdAndUserIdAndStatusNot(UUID eventId, long userId, DeliveryStatus status);
+    List<Delivery> findAllByEventIdAndUserIdAndNotificationTypeAndStatusNot(
+            UUID eventId, long userId, NotificationType notificationType, DeliveryStatus status);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select d from Delivery d where d.id = :id")

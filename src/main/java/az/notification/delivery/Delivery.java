@@ -19,6 +19,8 @@ public class Delivery {
     @Enumerated(EnumType.STRING)
     private Channel channel;
     @Enumerated(EnumType.STRING)
+    private NotificationType notificationType;
+    @Enumerated(EnumType.STRING)
     private DeliveryStatus status;
     private int attemptCount;
     private Instant updatedAt;
@@ -32,6 +34,10 @@ public class Delivery {
 
     Channel channel() {
         return channel;
+    }
+
+    NotificationType notificationType() {
+        return notificationType;
     }
 
     DeliveryStatus status() {

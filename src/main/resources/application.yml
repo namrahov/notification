@@ -55,6 +55,7 @@ management:
 
 notification:
   rate-limits:
+    sms-otp-share-percent: ${SMS_OTP_SHARE_PERCENT:60}
     providers:
       simulated-push:
         requests-per-second: ${PUSH_REQUESTS_PER_SECOND:5000}

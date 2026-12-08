@@ -22,15 +22,15 @@ public class DeliveryProcessing {
     }
 
     @Transactional
-    public Optional<ProviderCall> claim(UUID deliveryId, Channel channel, String providerId) {
+    public Optional<ProviderCall> claim(UUID deliveryId, Channel channel, NotificationType type, String providerId) {
         Delivery delivery = getLockedDelivery(deliveryId);
-        if (delivery.channel() != channel) {
-            throw new IllegalArgumentException("Job is on the wrong channel topic");
+        if (delivery.channel() != channel || delivery.notificationType() != type) {
+            throw new IllegalArgumentException("Job is on the wrong delivery topic");
         }
         Instant now = Instant.now();
         return switch (delivery.status()) {
             case PENDING -> {
-                rateLimiter.requirePermit(providerId);
+                rateLimiter.requirePermit(providerId, type);
                 delivery.startAttempt(now);
                 DeliveryAttempt attempt = attempts.save(new DeliveryAttempt(delivery, providerId, now));
                 yield Optional.of(new ProviderCall(attempt.providerId(), attempt.requestIdempotencyKey(),
