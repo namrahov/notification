@@ -20,7 +20,7 @@ public class DeliveryAttempt {
     private UUID requestIdempotencyKey;
     private String providerMessageId;
     @Enumerated(EnumType.STRING)
-    private DeliveryStatus status;
+    private AttemptStatus status;
     private Instant createdAt;
     private Instant updatedAt;
 
@@ -33,7 +33,7 @@ public class DeliveryAttempt {
         attemptNumber = delivery.attemptCount();
         this.providerId = providerId;
         requestIdempotencyKey = delivery.id();
-        status = DeliveryStatus.PROCESSING;
+        status = AttemptStatus.PROCESSING;
         createdAt = now;
         updatedAt = now;
     }
@@ -47,13 +47,22 @@ public class DeliveryAttempt {
     }
 
     void markUnknown(Instant now) {
-        status = DeliveryStatus.UNKNOWN;
+        status = AttemptStatus.UNKNOWN;
         updatedAt = now;
     }
 
     void markAccepted(String providerMessageId, Instant now) {
         this.providerMessageId = providerMessageId;
-        status = DeliveryStatus.ACCEPTED;
+        status = AttemptStatus.ACCEPTED;
         updatedAt = now;
+    }
+
+    void markRateLimited(Instant now) {
+        status = AttemptStatus.RATE_LIMITED;
+        updatedAt = now;
+    }
+
+    private enum AttemptStatus {
+        PROCESSING, UNKNOWN, ACCEPTED, RATE_LIMITED
     }
 }

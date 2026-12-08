@@ -19,6 +19,7 @@ Stack: Java 26, Gradle, Spring Boot 4.1, JPA, PostgreSQL, Liquibase (same as `..
 - Set `DB_PASSWORD` (and optionally `DB_URL`, `DB_USERNAME`) in the terminal or IntelliJ run configuration —
   see `.env.example`. No password is stored in the project.
 - Start a Kafka broker on `localhost:9092` or set `KAFKA_BOOTSTRAP_SERVERS`.
+- Start Redis on `localhost:6379` or set `REDIS_HOST` and `REDIS_PORT`.
 - The app listens on port `8083` (`SERVER_PORT`), so it can run next to twitter (`8080`), whatsapp (`8081`)
   and youtube (`8082`).
 
@@ -28,7 +29,7 @@ Stack: Java 26, Gradle, Spring Boot 4.1, JPA, PostgreSQL, Liquibase (same as `..
 ./gradlew integrationTest
 ```
 
-The integration tests use Testcontainers and require a running Docker engine.
+The integration tests use Testcontainers to start PostgreSQL, Kafka and Redis on a running Docker engine.
 
 ## Try the notification flow
 
@@ -53,6 +54,24 @@ delivery requires a provider confirmation. The `notification_deliveries` and `no
 show the stored state. Replaying the same event reuses the original deliveries and their routing decisions.
 If a worker loses a response or stops before recording acceptance, the replay checks the simulated provider
 using the original idempotency key. The real Order Service owns publication of `OrderCreated` from its outbox.
+
+## Provider rate limiting
+
+All worker instances share an atomic Redis token bucket per provider ID. Each simulated provider defaults to
+5,000 requests per second with a burst capacity of 100. Set `PUSH_REQUESTS_PER_SECOND`, `EMAIL_REQUESTS_PER_SECOND`
+or `SMS_REQUESTS_PER_SECOND` to adjust the refill rate. The corresponding `*_BURST_CAPACITY` sets the maximum
+burst. If two channels share a real provider account quota, use the same provider ID for both.
+
+An exhausted bucket pauses the affected Kafka listener and leaves the job eligible for redelivery. When Redis
+is unavailable, new sends wait for a quota decision. A provider adapter can report 429 with its `Retry-After`
+header to record a shared cooldown. The current simulated provider normally accepts calls, and the integration
+test injects a 429 to verify the cooldown and redelivery. A provider with a strict rolling-window quota needs
+an algorithm that enforces that window.
+
+Actuator metrics include `notification.provider.quota.denied`, `notification.provider.rate.limited`, and
+`notification.delivery.oldest.pending` (seconds per channel from PostgreSQL). To inspect them locally, set
+`MANAGEMENT_WEB_EXPOSURE=health,info,metrics`. Kafka consumer lag measures work still queued in Kafka,
+including input events that have yet to produce delivery records.
 
 ## Authentication (development)
 

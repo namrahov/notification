@@ -2,7 +2,10 @@ package az.notification.messaging;
 
 import az.notification.delivery.Channel;
 import az.notification.delivery.DeliveryProcessing;
+import az.notification.provider.ProviderRateLimitedException;
 import az.notification.provider.SimulatedProvider;
+import az.notification.ratelimit.ProviderRateLimiter;
+import az.notification.ratelimit.RateLimitDeferredException;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
 
@@ -13,10 +16,12 @@ import java.util.UUID;
 public class ChannelWorkers {
     private final DeliveryProcessing processing;
     private final SimulatedProvider provider;
+    private final ProviderRateLimiter rateLimiter;
 
-    public ChannelWorkers(DeliveryProcessing processing, SimulatedProvider provider) {
+    public ChannelWorkers(DeliveryProcessing processing, SimulatedProvider provider, ProviderRateLimiter rateLimiter) {
         this.processing = processing;
         this.provider = provider;
+        this.rateLimiter = rateLimiter;
     }
 
     @KafkaListener(id = "notification-push-worker", topics = Topics.PUSH)
@@ -38,15 +43,29 @@ public class ChannelWorkers {
         processing.claim(deliveryId, channel, providerId).ifPresent(call -> {
             String providerMessageId;
             try {
-                Optional<String> accepted = call.reconcile()
-                        ? provider.findAcceptance(call.providerId(), call.idempotencyKey())
-                        : Optional.empty();
-                providerMessageId = accepted.orElseGet(() -> provider.send(call.providerId(), call.idempotencyKey()));
+                providerMessageId = sendOrReconcile(call);
+            } catch (RateLimitDeferredException deferred) {
+                throw deferred;
+            } catch (ProviderRateLimitedException rejection) {
+                long delay = rateLimiter.defer(call.providerId(), rejection.retryAfter());
+                processing.rateLimited(deliveryId, call.attemptNumber());
+                throw new RateLimitDeferredException(delay);
             } catch (RuntimeException providerFailure) {
                 processing.unknown(deliveryId);
                 throw new IllegalStateException("Provider outcome is unknown", providerFailure);
             }
             processing.accepted(deliveryId, providerMessageId);
         });
+    }
+
+    private String sendOrReconcile(DeliveryProcessing.ProviderCall call) {
+        if (call.reconcile()) {
+            Optional<String> previousAcceptance = provider.findAcceptance(call.providerId(), call.idempotencyKey());
+            if (previousAcceptance.isPresent()) {
+                return previousAcceptance.get();
+            }
+            rateLimiter.requirePermit(call.providerId());
+        }
+        return provider.send(call.providerId(), call.idempotencyKey());
     }
 }
