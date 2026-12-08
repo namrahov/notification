@@ -1,0 +1,5 @@
+package az.notification.delivery;
+
+public enum DeliveryFailure {
+    OUTCOME_UNKNOWN, RATE_LIMITED, TEMPORARY_REJECTION, PERMANENT_REJECTION, CIRCUIT_OPEN, ATTEMPTS_EXHAUSTED, EXPIRED
+}

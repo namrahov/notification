@@ -30,7 +30,7 @@ public class KafkaConfig {
     KafkaAdmin.NewTopics notificationTopics() {
         return new KafkaAdmin.NewTopics(topic(Topics.ORDER_CREATED), topic(Topics.PUSH),
                 topic(Topics.EMAIL), topic(Topics.SMS), topic(Topics.SMS_OTP_REQUESTED), topic(Topics.SMS_MARKETING_REQUESTED),
-                topic(Topics.SMS_OTP), topic(Topics.SMS_MARKETING));
+                topic(Topics.SMS_OTP), topic(Topics.SMS_MARKETING), topic(Topics.DEAD_LETTER));
     }
 
     @Bean

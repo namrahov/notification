@@ -9,3 +9,6 @@ databaseChangeLog:
   - include:
       file: changes/003-add-sms-priority.sql
       relativeToChangelogFile: true
+  - include:
+      file: changes/004-add-durable-retries.sql
+      relativeToChangelogFile: true
