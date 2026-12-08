@@ -23,6 +23,7 @@ import org.apache.kafka.common.serialization.StringDeserializer;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -31,6 +32,8 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -40,9 +43,18 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -69,11 +81,13 @@ import static org.mockito.Mockito.verify;
 
 @Testcontainers
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "notification.retry.max-attempts=2", "notification.retry.base-delay-ms=100",
         "notification.retry.max-delay-ms=500", "notification.retry.poll-interval-ms=100"
 })
 class NotificationFlowIT {
+    private static final String TEST_WEBHOOK_SECRET = UUID.randomUUID().toString();
+
     @Container
     @ServiceConnection
     static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:17-alpine");
@@ -85,6 +99,15 @@ class NotificationFlowIT {
     @Container
     @ServiceConnection(name = "redis")
     static final GenericContainer<?> REDIS = new GenericContainer<>("redis:7.4.2").withExposedPorts(6379);
+
+    @DynamicPropertySource
+    static void webhookSecrets(DynamicPropertyRegistry registry) {
+        registry.add("notification.webhook.secrets.simulated-email", () -> TEST_WEBHOOK_SECRET);
+        registry.add("notification.webhook.secrets.simulated-sms", () -> TEST_WEBHOOK_SECRET);
+    }
+
+    @LocalServerPort
+    private int port;
 
     @Autowired
     private KafkaTemplate<String, String> kafka;
@@ -550,6 +573,140 @@ class NotificationFlowIT {
     private UUID planDelivery(Channel channel, long userId) {
         return planning.plan(UUID.randomUUID(), userId, userId).stream()
                 .filter(job -> job.channel() == channel).findFirst().orElseThrow().deliveryId();
+    }
+
+    @Test
+    void webhookDeduplicatesEventsAndIgnoresAStaleAcceptance() throws Exception {
+        UUID id = planDelivery(Channel.EMAIL, 117);
+        String messageId = acceptDelivery(id, Channel.EMAIL, EMAIL_PRIMARY);
+        String eventId = UUID.randomUUID().toString();
+        String delivered = webhookBody(eventId, messageId, "DELIVERED");
+
+        assertThat(signedWebhook(EMAIL_PRIMARY, delivered).statusCode()).isEqualTo(204);
+        assertThat(signedWebhook(EMAIL_PRIMARY, delivered).statusCode()).isEqualTo(204);
+        assertThat(webhookReceipts(EMAIL_PRIMARY, eventId)).isEqualTo(1);
+        assertThat(signedWebhook(EMAIL_PRIMARY, webhookBody(eventId, messageId, "ACCEPTED")).statusCode()).isEqualTo(409);
+
+        assertThat(signedWebhook(EMAIL_PRIMARY, webhookBody(UUID.randomUUID().toString(), messageId, "ACCEPTED"))
+                .statusCode()).isEqualTo(204);
+        assertThat(status(id)).isEqualTo("DELIVERED");
+        assertThat(signedWebhook(EMAIL_PRIMARY, webhookBody(UUID.randomUUID().toString(), messageId, "COMPLAINED"))
+                .statusCode()).isEqualTo(204);
+        assertThat(signedWebhook(EMAIL_PRIMARY, webhookBody(UUID.randomUUID().toString(), messageId, "DELIVERED"))
+                .statusCode()).isEqualTo(204);
+        assertThat(status(id)).isEqualTo("COMPLAINED");
+    }
+
+    @Test
+    void webhookCanBeRetriedAfterTheProviderMessageIdIsRecorded() throws Exception {
+        UUID id = planDelivery(Channel.EMAIL, 118);
+        var job = new DeliveryJob(id, null);
+        var call = processing.claim(job, Channel.EMAIL, NotificationType.ORDER_CREATED, EMAIL_PRIMARY).orElseThrow();
+        String messageId = provider.send(call.providerId(), call.idempotencyKey());
+        String eventId = UUID.randomUUID().toString();
+        String body = webhookBody(eventId, messageId, "DELIVERED");
+
+        var early = signedWebhook(EMAIL_PRIMARY, body);
+        assertThat(early.statusCode()).isEqualTo(503);
+        assertThat(early.headers().firstValue("Retry-After")).contains("5");
+        assertThat(webhookReceipts(EMAIL_PRIMARY, eventId)).isZero();
+
+        processing.accepted(job, call.attemptNumber(), messageId);
+        assertThat(signedWebhook(EMAIL_PRIMARY, body).statusCode()).isEqualTo(204);
+        assertThat(status(id)).isEqualTo("DELIVERED");
+        assertThat(webhookReceipts(EMAIL_PRIMARY, eventId)).isEqualTo(1);
+    }
+
+    @Test
+    void webhookRejectsTamperedExpiredAndRetargetedSignatures() throws Exception {
+        UUID id = planDelivery(Channel.EMAIL, 119);
+        String messageId = acceptDelivery(id, Channel.EMAIL, EMAIL_PRIMARY);
+        String eventId = UUID.randomUUID().toString();
+        String body = webhookBody(eventId, messageId, "DELIVERED");
+        String now = Long.toString(Instant.now().getEpochSecond());
+        String expired = Long.toString(Instant.now().minusSeconds(600).getEpochSecond());
+        String signature = webhookSignature(EMAIL_PRIMARY, now, body);
+
+        assertThat(postWebhook(EMAIL_PRIMARY, now, signature, body + " ").statusCode()).isEqualTo(401);
+        assertThat(postWebhook(SMS_PRIMARY, now, signature, body).statusCode()).isEqualTo(401);
+        assertThat(postWebhook(EMAIL_PRIMARY, expired, webhookSignature(EMAIL_PRIMARY, expired, body), body)
+                .statusCode()).isEqualTo(401);
+        assertThat(signedWebhook(EMAIL_PRIMARY, "{}").statusCode()).isEqualTo(400);
+        assertThat(signedWebhook(EMAIL_PRIMARY, body + " {}").statusCode()).isEqualTo(400);
+        assertThat(signedWebhook(EMAIL_PRIMARY, body.replace("\"" + eventId + "\"", "123")).statusCode())
+                .isEqualTo(400);
+        assertThat(signedWebhook(EMAIL_PRIMARY, body.replace("\"eventId\":", "\"eventId\":\"other\",\"eventId\":"))
+                .statusCode()).isEqualTo(400);
+        assertThat(signedWebhook(EMAIL_PRIMARY, " ".repeat(16_385)).statusCode()).isEqualTo(413);
+        assertThat(status(id)).isEqualTo("ACCEPTED");
+        assertThat(webhookReceipts(EMAIL_PRIMARY, eventId)).isZero();
+    }
+
+    @Test
+    void webhookCorrelatesWithinTheProviderAndKeepsBouncedTerminal() throws Exception {
+        UUID email = planDelivery(Channel.EMAIL, 120);
+        UUID sms = planDelivery(Channel.SMS, 121);
+        String emailMessage = acceptDelivery(email, Channel.EMAIL, EMAIL_PRIMARY);
+        String smsMessage = acceptDelivery(sms, Channel.SMS, SMS_PRIMARY);
+        String sharedEventId = UUID.randomUUID().toString();
+
+        assertThat(signedWebhook(SMS_PRIMARY, webhookBody(sharedEventId, emailMessage, "DELIVERED"))
+                .statusCode()).isEqualTo(503);
+        assertThat(signedWebhook(EMAIL_PRIMARY, webhookBody(sharedEventId, emailMessage, "BOUNCED"))
+                .statusCode()).isEqualTo(204);
+        assertThat(signedWebhook(SMS_PRIMARY, webhookBody(sharedEventId, smsMessage, "DELIVERED"))
+                .statusCode()).isEqualTo(204);
+        assertThat(signedWebhook(EMAIL_PRIMARY, webhookBody(UUID.randomUUID().toString(), emailMessage, "DELIVERED"))
+                .statusCode()).isEqualTo(204);
+        assertThat(status(email)).isEqualTo("BOUNCED");
+        assertThat(status(sms)).isEqualTo("DELIVERED");
+        assertThat(webhookReceipts(EMAIL_PRIMARY, sharedEventId)).isEqualTo(1);
+        assertThat(webhookReceipts(SMS_PRIMARY, sharedEventId)).isEqualTo(1);
+    }
+
+    private String acceptDelivery(UUID id, Channel channel, String providerId) {
+        var job = new DeliveryJob(id, null);
+        var call = processing.claim(job, channel, NotificationType.ORDER_CREATED, providerId).orElseThrow();
+        String messageId = provider.send(call.providerId(), call.idempotencyKey());
+        processing.accepted(job, call.attemptNumber(), messageId);
+        return messageId;
+    }
+
+    private int webhookReceipts(String providerId, String eventId) {
+        return jdbc.sql("""
+                SELECT COUNT(*) FROM notification_provider_webhook_events WHERE provider_id = :provider AND event_id = :event
+                """).param("provider", providerId).param("event", eventId).query(Integer.class).single();
+    }
+
+    private HttpResponse<Void> signedWebhook(String providerId, String body) throws Exception {
+        String now = Long.toString(Instant.now().getEpochSecond());
+        return postWebhook(providerId, now, webhookSignature(providerId, now, body), body);
+    }
+
+    private HttpResponse<Void> postWebhook(String providerId, String timestamp, String signature, String body) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/webhooks/providers/" + providerId))
+                .timeout(Duration.ofSeconds(10))
+                .header("Content-Type", "application/json")
+                .header("X-Webhook-Timestamp", timestamp)
+                .header("X-Webhook-Signature", signature)
+                .POST(HttpRequest.BodyPublishers.ofString(body))
+                .build();
+        try (var client = HttpClient.newHttpClient()) {
+            return client.send(request, HttpResponse.BodyHandlers.discarding());
+        }
+    }
+
+    private static String webhookSignature(String providerId, String timestamp, String body) throws Exception {
+        Mac hmac = Mac.getInstance("HmacSHA256");
+        hmac.init(new SecretKeySpec(TEST_WEBHOOK_SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        return HexFormat.of().formatHex(hmac.doFinal((providerId + "." + timestamp + "." + body)
+                .getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private static String webhookBody(String eventId, String providerMessageId, String type) {
+        return """
+                {"eventId":"%s","providerMessageId":"%s","type":"%s"}
+                """.formatted(eventId, providerMessageId, type);
     }
 
     private UUID planMarketing(long userId) {

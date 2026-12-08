@@ -1,0 +1,17 @@
+$kind: http-request
+name: Deliver a signed status event
+url: '{{baseUrl}}/webhooks/providers/{{providerId}}'
+method: POST
+headers:
+  Content-Type: application/json
+  X-Webhook-Timestamp: '{{webhookTimestamp}}'
+  X-Webhook-Signature: '{{webhookSignature}}'
+body:
+  type: json
+  content: '{{webhookBody}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |
+      pm.test("Status event acknowledged", () => pm.response.to.have.status(204));
+order: 1000

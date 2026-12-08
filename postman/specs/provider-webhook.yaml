@@ -1,0 +1,64 @@
+openapi: 3.1.0
+info:
+  title: Notification provider webhook
+  version: 1.0.0
+paths:
+  /webhooks/providers/{providerId}:
+    post:
+      operationId: receiveProviderWebhook
+      summary: Record a signed notification status event
+      description: |
+        Sign the exact bytes of the request body with HMAC-SHA256 using the provider's configured secret.
+        The signed bytes are the provider ID in UTF-8, a dot, the timestamp header in ASCII, a dot,
+        and the unmodified request body.
+        Use a fresh timestamp and signature when retrying an event, and keep its event ID and contents stable.
+        Exact duplicate events and events whose status transition is no longer applicable receive 204.
+      parameters:
+        - name: providerId
+          in: path
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 40}
+        - name: X-Webhook-Timestamp
+          in: header
+          required: true
+          description: Unix time in seconds, within 300 seconds of the server clock by default.
+          schema: {type: string, pattern: '^[0-9]{1,19}$'}
+        - name: X-Webhook-Signature
+          in: header
+          required: true
+          description: Hex-encoded HMAC-SHA256 of the timestamp and raw body.
+          schema: {type: string, pattern: '^[0-9a-fA-F]{64}$'}
+      requestBody:
+        required: true
+        description: The JSON body may be up to 16384 bytes.
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [eventId, providerMessageId, type]
+              properties:
+                eventId: {type: string, minLength: 1, maxLength: 255, pattern: '^[^\x00]+$'}
+                providerMessageId: {type: string, minLength: 1, maxLength: 255, pattern: '^[^\x00]+$'}
+                type: {type: string, enum: [ACCEPTED, DELIVERED, BOUNCED, COMPLAINED]}
+            example:
+              eventId: evt-delivered-1
+              providerMessageId: msg-1
+              type: DELIVERED
+      responses:
+        '204':
+          description: Event recorded, acknowledged as a duplicate, or ignored by the status rules.
+        '400':
+          description: Invalid JSON or event fields.
+        '401':
+          description: Missing, invalid, or expired signature, or provider signing is unconfigured.
+        '409':
+          description: The event ID already identifies different event contents for this provider.
+        '413':
+          description: The body exceeds the request size limit.
+        '415':
+          description: The content type is not application/json.
+        '503':
+          description: The matching provider attempt has not been recorded yet. Retry the same event.
+          headers:
+            Retry-After:
+              schema: {type: integer, example: 5}

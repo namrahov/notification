@@ -7,4 +7,6 @@ import java.util.UUID;
 
 interface DeliveryAttemptRepository extends JpaRepository<DeliveryAttempt, UUID> {
     Optional<DeliveryAttempt> findByDeliveryIdAndAttemptNumber(UUID deliveryId, int attemptNumber);
+
+    Optional<DeliveryAttempt> findByProviderIdAndProviderMessageId(String providerId, String providerMessageId);
 }

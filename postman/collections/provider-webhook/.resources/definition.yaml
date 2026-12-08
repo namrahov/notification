@@ -1,0 +1,6 @@
+$kind: collection
+name: Notification provider webhook
+description: Local request for a configured simulated provider. Use the contract under postman/specs to sign the exact request body.
+variables:
+  baseUrl: 'http://localhost:8083'
+  providerId: 'simulated-email'

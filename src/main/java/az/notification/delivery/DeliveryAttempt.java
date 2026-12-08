@@ -27,6 +27,18 @@ public class DeliveryAttempt {
     protected DeliveryAttempt() {
     }
 
+    UUID id() {
+        return id;
+    }
+
+    UUID deliveryId() {
+        return deliveryId;
+    }
+
+    int attemptNumber() {
+        return attemptNumber;
+    }
+
     DeliveryAttempt(Delivery delivery, String providerId, Instant now) {
         id = UUID.randomUUID();
         deliveryId = delivery.id();
