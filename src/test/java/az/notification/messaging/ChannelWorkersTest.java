@@ -1,12 +1,17 @@
 package az.notification.messaging;
 
 import az.notification.delivery.Channel;
+import az.notification.delivery.DeliveryFailure;
+import az.notification.delivery.DeliveryJob;
 import az.notification.delivery.DeliveryProcessing;
 import az.notification.delivery.NotificationType;
+import az.notification.delivery.RetryProperties;
+import az.notification.provider.ProviderCircuitBreakers;
 import az.notification.provider.ProviderRateLimitedException;
 import az.notification.provider.SimulatedProvider;
 import az.notification.ratelimit.ProviderRateLimiter;
-import az.notification.ratelimit.RateLimitDeferredException;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
@@ -15,6 +20,7 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -23,47 +29,72 @@ import static org.mockito.Mockito.when;
 class ChannelWorkersTest {
     private static final String EMAIL_PROVIDER = "simulated-email";
     private final UUID deliveryId = UUID.randomUUID();
+    private final DeliveryJob job = new DeliveryJob(deliveryId, null);
     private final DeliveryProcessing processing = mock(DeliveryProcessing.class);
     private final SimulatedProvider provider = mock(SimulatedProvider.class);
     private final ProviderRateLimiter limiter = mock(ProviderRateLimiter.class);
-    private final ChannelWorkers worker = new ChannelWorkers(processing, provider, limiter);
+    private final ProviderCircuitBreakers circuits = new ProviderCircuitBreakers(
+            new RetryProperties(2, 60000, 100, 500, 30000, 1), new SimpleMeterRegistry());
+    private final ChannelWorkers worker = new ChannelWorkers(processing, provider, limiter, circuits);
 
     @Test
     void reconcilesAnAcceptanceWithoutSendingAgain() {
-        when(processing.claim(deliveryId, Channel.EMAIL, NotificationType.ORDER_CREATED, EMAIL_PROVIDER))
+        when(processing.claim(job, Channel.EMAIL, NotificationType.ORDER_CREATED, EMAIL_PROVIDER))
                 .thenReturn(Optional.of(new DeliveryProcessing.ProviderCall(EMAIL_PROVIDER, deliveryId, 1, true)));
         when(provider.findAcceptance(EMAIL_PROVIDER, deliveryId)).thenReturn(Optional.of("provider-message"));
 
         worker.sendEmail(deliveryId.toString());
 
-        verify(processing).accepted(deliveryId, "provider-message");
+        verify(processing).accepted(job, 1, "provider-message");
         verify(provider, never()).send(EMAIL_PROVIDER, deliveryId);
         verify(limiter, never()).requirePermit(EMAIL_PROVIDER, NotificationType.ORDER_CREATED);
     }
 
     @Test
-    void recordsAnUnknownOutcomeAndLeavesTheKafkaRecordEligibleForRedelivery() {
-        when(processing.claim(deliveryId, Channel.EMAIL, NotificationType.ORDER_CREATED, EMAIL_PROVIDER))
+    void persistsAnUnknownOutcomeAndDefersNewJobsWhileTheProviderCircuitIsOpen() {
+        when(processing.claim(job, Channel.EMAIL, NotificationType.ORDER_CREATED, EMAIL_PROVIDER))
                 .thenReturn(Optional.of(new DeliveryProcessing.ProviderCall(EMAIL_PROVIDER, deliveryId, 1, false)));
         when(provider.send(EMAIL_PROVIDER, deliveryId)).thenThrow(new IllegalStateException("Lost reply"));
 
-        assertThatThrownBy(() -> worker.sendEmail(deliveryId.toString()))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessage("Provider outcome is unknown");
-        verify(processing).unknown(deliveryId);
+        worker.sendEmail(job.encode());
+        verify(processing).recordFailure(job, 1, DeliveryFailure.OUTCOME_UNKNOWN, Duration.ZERO);
+        assertThat(circuits.forProvider(EMAIL_PROVIDER).getState()).isEqualTo(CircuitBreaker.State.OPEN);
+        assertThat(circuits.forProvider("simulated-push").getState()).isEqualTo(CircuitBreaker.State.CLOSED);
+
+        var nextJob = new DeliveryJob(UUID.randomUUID(), null);
+        worker.sendEmail(nextJob.encode());
+        verify(processing).deferOpenCircuit(nextJob, Channel.EMAIL, NotificationType.ORDER_CREATED, Duration.ofSeconds(30));
+        verify(processing, never()).claim(nextJob, Channel.EMAIL, NotificationType.ORDER_CREATED, EMAIL_PROVIDER);
+        verify(provider, never()).send(EMAIL_PROVIDER, nextJob.deliveryId());
     }
 
     @Test
     void turnsProvider429IntoSharedCooldownAndDefersTheKafkaRecord() {
-        when(processing.claim(deliveryId, Channel.EMAIL, NotificationType.ORDER_CREATED, EMAIL_PROVIDER))
+        when(processing.claim(job, Channel.EMAIL, NotificationType.ORDER_CREATED, EMAIL_PROVIDER))
                 .thenReturn(Optional.of(new DeliveryProcessing.ProviderCall(EMAIL_PROVIDER, deliveryId, 1, false)));
         when(provider.send(EMAIL_PROVIDER, deliveryId)).thenThrow(new ProviderRateLimitedException("2"));
         when(limiter.defer(EMAIL_PROVIDER, Duration.ofSeconds(2))).thenReturn(2500L);
 
-        assertThatThrownBy(() -> worker.sendEmail(deliveryId.toString()))
-                .isInstanceOfSatisfying(RateLimitDeferredException.class, result ->
-                        assertThat(result.retryAfterMillis()).isEqualTo(2500L));
-        verify(processing).rateLimited(deliveryId, 1);
-        verify(processing, never()).unknown(deliveryId);
+        worker.sendEmail(job.encode());
+        verify(processing).recordFailure(job, 1, DeliveryFailure.RATE_LIMITED, Duration.ofMillis(2500));
+        assertThat(circuits.forProvider(EMAIL_PROVIDER).getState()).isEqualTo(CircuitBreaker.State.CLOSED);
+    }
+
+    @Test
+    void halfOpenCircuitAllowsTwoRecoveryProbes() {
+        var recovery = new ProviderCircuitBreakers(new RetryProperties(2, 60000, 100, 500, 50, 1),
+                new SimpleMeterRegistry());
+        var breaker = recovery.forProvider(EMAIL_PROVIDER);
+        assertThatThrownBy(() -> breaker.executeRunnable(() -> {
+            throw new ProviderCircuitBreakers.RecordedFailure(new IllegalStateException());
+        })).isInstanceOf(ProviderCircuitBreakers.RecordedFailure.class);
+
+        await().atMost(Duration.ofSeconds(3)).until(breaker::tryAcquirePermission);
+        assertThat(breaker.getState()).isEqualTo(CircuitBreaker.State.HALF_OPEN);
+        assertThat(breaker.tryAcquirePermission()).isTrue();
+        assertThat(breaker.tryAcquirePermission()).isFalse();
+        breaker.onSuccess(0, java.util.concurrent.TimeUnit.MILLISECONDS);
+        breaker.onSuccess(0, java.util.concurrent.TimeUnit.MILLISECONDS);
+        assertThat(breaker.getState()).isEqualTo(CircuitBreaker.State.CLOSED);
     }
 }

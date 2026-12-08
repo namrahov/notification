@@ -26,7 +26,7 @@ public class DeliveryBacklogMetrics {
     private long ageSeconds(Channel channel) {
         return jdbc.sql("""
                 SELECT MIN(created_at) FROM notification_deliveries
-                WHERE channel = :channel AND status IN ('PENDING', 'PROCESSING', 'UNKNOWN')
+                WHERE channel = :channel AND status IN ('PENDING', 'PROCESSING', 'UNKNOWN', 'RETRY_PENDING')
                 """).param("channel", channel.name())
                 .query(OffsetDateTime.class)
                 .optional()

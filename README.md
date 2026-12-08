@@ -94,6 +94,28 @@ An SMS provider 429 applies one shared cooldown to both buckets.
 An explicit enabled `('MARKETING', 'SMS')` preference is required before publishing a marketing job. OTP uses
 its own preference and defaults to enabled. The simulated provider records acceptance of each request.
 
+## Durable delivery retries
+
+The worker commits `RETRY_PENDING` and `next_attempt_at` in PostgreSQL before acknowledging the original
+Kafka record. It uses exponential backoff with full jitter and honors the provider's `Retry-After` as a
+minimum delay. The scheduler leases due rows with `FOR UPDATE SKIP LOCKED` and publishes them to their original
+channel or SMS priority topic. It clears a dispatch after Kafka acknowledges it. An expired lease can be
+claimed again after a scheduler crash, and the dispatch token keeps stale Kafka replays from advancing the job.
+
+The defaults are six send attempts and a one-hour age limit. Set `NOTIFICATION_RETRY_MAX_ATTEMPTS`,
+`NOTIFICATION_RETRY_MAX_AGE_MS`, `NOTIFICATION_RETRY_BASE_DELAY_MS` or `NOTIFICATION_RETRY_MAX_DELAY_MS`
+to tune them. A lost send response triggers a lookup with the original idempotency key before another send.
+Permanent rejections and exhausted retries produce a `notification-dlq` event keyed by delivery ID. The event
+contains the attempt count and reason. DLQ consumers can deduplicate broker replays by delivery ID.
+
+Resilience4j keeps a circuit breaker per provider in each app instance. An open circuit defers work without
+starting a send attempt. Half-open allows two probes, and every actual retry send still takes a Redis permit.
+An adapter can report a definite rejection with `ProviderRejectedException`, or a provider throttle with
+`ProviderRateLimitedException`. The simulated provider normally succeeds. Integration tests inject failures.
+
+Actuator metrics include `notification.delivery.retry.published`, `notification.delivery.dlq.published`, and
+`notification.provider.circuit.state`. A published DLQ record also emits a warning with the delivery ID and reason.
+
 ## Authentication (development)
 
 Same as youtube: the caller's id comes from the `X-User-Id` header (the API-gateway pattern, where the gateway

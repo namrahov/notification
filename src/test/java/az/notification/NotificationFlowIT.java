@@ -1,16 +1,22 @@
 package az.notification;
 
 import az.notification.delivery.Channel;
+import az.notification.delivery.DeliveryFailure;
+import az.notification.delivery.DeliveryJob;
 import az.notification.delivery.DeliveryPlanning;
 import az.notification.delivery.DeliveryProcessing;
 import az.notification.delivery.NotificationType;
 import az.notification.messaging.Topics;
 import az.notification.provider.ProviderRateLimitedException;
+import az.notification.provider.ProviderRejectedException;
 import az.notification.provider.SimulatedProvider;
 import az.notification.ratelimit.ProviderRateLimiter;
 import az.notification.ratelimit.RateLimitDeferredException;
 import az.notification.ratelimit.RateLimitProperties;
 import io.micrometer.core.instrument.MeterRegistry;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.common.serialization.StringDeserializer;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -19,6 +25,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -28,6 +35,7 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -38,10 +46,16 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static az.notification.ratelimit.RateLimitProperties.SMS_PROVIDER;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.verify;
 
 @Testcontainers
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE)
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
+        "notification.retry.max-attempts=2", "notification.retry.base-delay-ms=100",
+        "notification.retry.max-delay-ms=500", "notification.retry.poll-interval-ms=100"
+})
 class NotificationFlowIT {
     @Container
     @ServiceConnection
@@ -106,7 +120,7 @@ class NotificationFlowIT {
         UUID deliveryId = planning.plan(UUID.randomUUID(), 2, 102).stream()
                 .filter(job -> job.channel() == Channel.EMAIL)
                 .findFirst().orElseThrow().deliveryId();
-        var call = processing.claim(deliveryId, Channel.EMAIL, NotificationType.ORDER_CREATED, "simulated-email")
+        var call = processing.claim(new DeliveryJob(deliveryId, null), Channel.EMAIL, NotificationType.ORDER_CREATED, "simulated-email")
                 .orElseThrow();
         String providerMessageId = provider.send(call.providerId(), call.idempotencyKey());
         assertThat(status(deliveryId)).isEqualTo("PROCESSING");
@@ -178,6 +192,10 @@ class NotificationFlowIT {
         doThrow(new ProviderRateLimitedException("2")).doCallRealMethod().when(provider).send("simulated-sms", id);
 
         kafka.send(Topics.SMS, id.toString(), id.toString()).get(15, TimeUnit.SECONDS);
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(status(id)).isEqualTo("RETRY_PENDING"));
+        assertThat(jdbc.sql("SELECT next_attempt_at IS NOT NULL FROM notification_deliveries WHERE id = :id")
+                .param("id", id).query(Boolean.class).single()).isTrue();
+        kafka.send(Topics.SMS, id.toString(), id.toString()).get(15, TimeUnit.SECONDS);
 
         await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(status(id)).isEqualTo("ACCEPTED"));
         assertThat(jdbc.sql("""
@@ -241,6 +259,72 @@ class NotificationFlowIT {
         } finally {
             redis.delete(providerBucket);
         }
+    }
+
+    @Test
+    void scheduledReconciliationFindsAnAcceptanceEvenWhenTheSendResponseWasLost() throws Exception {
+        UUID id = planDelivery(Channel.EMAIL, 106);
+        doAnswer(invocation -> {
+            invocation.callRealMethod();
+            throw new IllegalStateException("Lost reply after provider acceptance");
+        }).when(provider).send("simulated-email", id);
+
+        kafka.send(Topics.EMAIL, id.toString(), id.toString()).get(15, TimeUnit.SECONDS);
+
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(status(id)).isEqualTo("ACCEPTED"));
+        verify(provider).send("simulated-email", id);
+        assertThat(attemptStatuses(id)).containsExactly("ACCEPTED");
+    }
+
+    @Test
+    void lateAcceptanceCancelsTheRetryForTheSameAttempt() {
+        UUID id = planDelivery(Channel.EMAIL, 108);
+        var job = new DeliveryJob(id, null);
+        var call = processing.claim(job, Channel.EMAIL, NotificationType.ORDER_CREATED, "simulated-email").orElseThrow();
+        processing.recordFailure(job, call.attemptNumber(), DeliveryFailure.OUTCOME_UNKNOWN, Duration.ofSeconds(10));
+        assertThat(status(id)).isEqualTo("RETRY_PENDING");
+
+        String providerMessageId = provider.send(call.providerId(), call.idempotencyKey());
+        processing.accepted(job, call.attemptNumber(), providerMessageId);
+
+        assertThat(status(id)).isEqualTo("ACCEPTED");
+        assertThat(jdbc.sql("SELECT dispatch_after IS NULL FROM notification_deliveries WHERE id = :id")
+                .param("id", id).query(Boolean.class).single()).isTrue();
+    }
+
+    @Test
+    void exhaustedRetryBudgetPublishesATerminalDeliveryToTheDeadLetterTopic() throws Exception {
+        UUID id = planDelivery(Channel.PUSH, 107);
+        doThrow(new ProviderRejectedException(true)).when(provider).send("simulated-push", id);
+
+        kafka.send(Topics.PUSH, id.toString(), id.toString()).get(15, TimeUnit.SECONDS);
+
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(status(id)).isEqualTo("FAILED"));
+        assertThat(attemptStatuses(id)).containsExactly("REJECTED", "REJECTED");
+        var consumerProperties = Map.<String, Object>of(
+                ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers(),
+                ConsumerConfig.GROUP_ID_CONFIG, "verification-" + id,
+                ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
+        try (var consumer = new KafkaConsumer<>(consumerProperties, new StringDeserializer(), new StringDeserializer())) {
+            consumer.subscribe(List.of(Topics.DEAD_LETTER));
+            await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+                var records = consumer.poll(Duration.ofMillis(300));
+                assertThat(records).anySatisfy(record -> {
+                    assertThat(record.key()).isEqualTo(id.toString());
+                    assertThat(record.value()).contains("ATTEMPTS_EXHAUSTED");
+                });
+            });
+        }
+    }
+
+    private UUID planDelivery(Channel channel, long userId) {
+        return planning.plan(UUID.randomUUID(), userId, userId).stream()
+                .filter(job -> job.channel() == channel).findFirst().orElseThrow().deliveryId();
+    }
+
+    private List<String> attemptStatuses(UUID id) {
+        return jdbc.sql("SELECT status FROM notification_attempts WHERE delivery_id = :id ORDER BY attempt_number")
+                .param("id", id).query(String.class).list();
     }
 
     private void requestSms(String topic, UUID eventId, long userId) throws Exception {

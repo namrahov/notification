@@ -7,6 +7,7 @@ import jakarta.persistence.Id;
 import jakarta.persistence.Table;
 
 import java.time.Instant;
+import java.util.Objects;
 import java.util.UUID;
 
 @Entity
@@ -23,7 +24,14 @@ public class Delivery {
     @Enumerated(EnumType.STRING)
     private DeliveryStatus status;
     private int attemptCount;
+    private Instant createdAt;
     private Instant updatedAt;
+    private Instant nextAttemptAt;
+    private int retryCount;
+    private UUID dispatchToken;
+    private Instant dispatchAfter;
+    @Enumerated(EnumType.STRING)
+    private DeliveryFailure failureReason;
 
     protected Delivery() {
     }
@@ -48,6 +56,18 @@ public class Delivery {
         return attemptCount;
     }
 
+    Instant createdAt() {
+        return createdAt;
+    }
+
+    int retryCount() {
+        return retryCount;
+    }
+
+    boolean matches(DeliveryJob job) {
+        return Objects.equals(dispatchToken, job.dispatchToken());
+    }
+
     void startAttempt(Instant now) {
         attemptCount++;
         changeStatus(DeliveryStatus.PROCESSING, now);
@@ -56,5 +76,24 @@ public class Delivery {
     void changeStatus(DeliveryStatus status, Instant now) {
         this.status = status;
         updatedAt = now;
+        nextAttemptAt = null;
+        dispatchAfter = null;
+        failureReason = null;
+    }
+
+    void scheduleRetry(Instant now, Instant due, DeliveryFailure failure) {
+        changeStatus(DeliveryStatus.RETRY_PENDING, now);
+        retryCount++;
+        nextAttemptAt = due;
+        dispatchAfter = due;
+        dispatchToken = UUID.randomUUID();
+        failureReason = failure;
+    }
+
+    void fail(Instant now, DeliveryFailure failure) {
+        changeStatus(DeliveryStatus.FAILED, now);
+        dispatchAfter = now;
+        dispatchToken = UUID.randomUUID();
+        failureReason = failure;
     }
 }

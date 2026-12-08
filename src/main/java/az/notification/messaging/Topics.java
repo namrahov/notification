@@ -12,6 +12,7 @@ public final class Topics {
     public static final String SMS_MARKETING_REQUESTED = "sms-marketing-requested";
     public static final String SMS_OTP = "sms-otp";
     public static final String SMS_MARKETING = "sms-marketing";
+    public static final String DEAD_LETTER = "notification-dlq";
 
     private Topics() {
     }

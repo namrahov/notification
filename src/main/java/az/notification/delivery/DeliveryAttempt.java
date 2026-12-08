@@ -62,7 +62,16 @@ public class DeliveryAttempt {
         updatedAt = now;
     }
 
+    void markRejected(Instant now) {
+        status = AttemptStatus.REJECTED;
+        updatedAt = now;
+    }
+
+    boolean needsReconciliation() {
+        return status == AttemptStatus.PROCESSING || status == AttemptStatus.UNKNOWN;
+    }
+
     private enum AttemptStatus {
-        PROCESSING, UNKNOWN, ACCEPTED, RATE_LIMITED
+        PROCESSING, UNKNOWN, ACCEPTED, RATE_LIMITED, REJECTED
     }
 }
