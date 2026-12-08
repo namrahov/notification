@@ -97,6 +97,19 @@ reaches its worker after the opt-out becomes `SUPPRESSED` without a send attempt
 preference row during provider handoff to order concurrent opt-outs and sends. A request accepted before the
 opt-out can still be reconciled. OTP uses its own preference and defaults to enabled.
 
+## Preference cache consistency
+
+SMS planning can reuse a Redis preference value when its revision matches PostgreSQL in the planning
+statement. A cache miss, Redis failure, or stale revision falls back to the database. A cached value
+never authorizes a provider handoff. Marketing checks PostgreSQL under the consent lock for each send.
+If that check fails, Kafka retains the work for retry. Redis quota checks still apply separately.
+
+PostgreSQL records an invalidation in the same transaction as every preference write or delete, including
+direct SQL changes. A separate scheduler leases committed outbox rows, invalidates Redis, and removes the row
+after Redis confirms the operation. A failed invalidation becomes eligible again when its lease expires.
+Redis keeps the invalidated revision as a temporary marker so delayed fills and out-of-order events cannot
+replace a newer entry. Cache values and markers expire after ten minutes.
+
 ## Durable delivery retries
 
 The worker commits `RETRY_PENDING` and `next_attempt_at` in PostgreSQL before acknowledging the original

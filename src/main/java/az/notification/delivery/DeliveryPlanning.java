@@ -1,5 +1,6 @@
 package az.notification.delivery;
 
+import az.notification.preference.PreferenceCache;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -11,10 +12,12 @@ import java.util.UUID;
 public class DeliveryPlanning {
     private final JdbcClient jdbc;
     private final DeliveryRepository deliveries;
+    private final PreferenceCache preferences;
 
-    public DeliveryPlanning(JdbcClient jdbc, DeliveryRepository deliveries) {
+    public DeliveryPlanning(JdbcClient jdbc, DeliveryRepository deliveries, PreferenceCache preferences) {
         this.jdbc = jdbc;
         this.deliveries = deliveries;
+        this.preferences = preferences;
     }
 
     @Transactional
@@ -44,22 +47,34 @@ public class DeliveryPlanning {
 
     @Transactional
     public List<Job> planSms(UUID eventId, long userId, NotificationType type) {
-        jdbc.sql("""
-                INSERT INTO notification_deliveries
-                    (id, event_id, user_id, channel, notification_type, status)
-                VALUES (:id, :eventId, :userId, 'SMS', :type,
-                    CASE WHEN COALESCE((
-                        SELECT enabled FROM notification_preferences
+        var key = new PreferenceCache.Key(userId, type.name(), Channel.SMS.name());
+        var cached = preferences.read(key).orElse(null);
+        // Verify the cache revision in the same PostgreSQL statement that makes the routing decision.
+        var effective = jdbc.sql("""
+                WITH preference AS MATERIALIZED (
+                    SELECT revision, CASE WHEN revision = :cachedRevision THEN :cachedEnabled ELSE enabled END AS enabled
+                        FROM notification_preferences
                         WHERE user_id = :userId AND notification_type = :type AND channel = 'SMS'
-                    ), :defaultEnabled) THEN 'PENDING' ELSE 'SUPPRESSED' END)
-                ON CONFLICT (event_id, user_id, channel) DO NOTHING
+                ), planned AS (
+                    INSERT INTO notification_deliveries (id, event_id, user_id, channel, notification_type, status)
+                    VALUES (:id, :eventId, :userId, 'SMS', :type,
+                        CASE WHEN COALESCE((SELECT enabled FROM preference), :defaultEnabled)
+                            THEN 'PENDING' ELSE 'SUPPRESSED' END)
+                    ON CONFLICT (event_id, user_id, channel) DO NOTHING
+                )
+                SELECT revision, enabled FROM preference
                 """)
                 .param("id", UUID.randomUUID())
                 .param("eventId", eventId)
                 .param("userId", userId)
                 .param("type", type.name())
+                .param("cachedRevision", cached == null ? -1L : cached.revision())
+                .param("cachedEnabled", cached != null && cached.enabled())
                 .param("defaultEnabled", type != NotificationType.MARKETING)
-                .update();
+                .query((row, index) -> new PreferenceCache.Snapshot(row.getLong("revision"), row.getBoolean("enabled")))
+                .optional();
+        effective.filter(snapshot -> !snapshot.equals(cached))
+                .ifPresent(snapshot -> preferences.rememberAfterCommit(key, snapshot));
 
         return jobs(eventId, userId, type);
     }

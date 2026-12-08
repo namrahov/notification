@@ -17,4 +17,11 @@ public class RetryConfig {
         scheduler.setThreadNamePrefix("notification-retry-");
         return scheduler;
     }
+
+    @Bean
+    ThreadPoolTaskScheduler preferenceInvalidationScheduler() {
+        var scheduler = new ThreadPoolTaskScheduler();
+        scheduler.setThreadNamePrefix("notification-preference-invalidation-");
+        return scheduler;
+    }
 }
