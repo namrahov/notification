@@ -151,6 +151,26 @@ The backup uses its own Redis quota and circuit breaker. SMS keeps its OTP reser
 The original delivery ID and attempt/age limits stay in force. Each provider deduplicates within its own
 namespace. If the outcome stays unknown until the age limit, the delivery goes to `notification-dlq`.
 
+## Provider webhooks
+
+`POST /webhooks/providers/{providerId}` accepts signed `ACCEPTED`, `DELIVERED`, `BOUNCED`, and `COMPLAINED`
+events. Set the corresponding `*_WEBHOOK_SECRET` in the application environment to enable a provider.
+The [OpenAPI contract](postman/specs/provider-webhook.yaml) describes signing and response codes. For the
+[saved Postman request](postman/collections/provider-webhook/delivered.request.yaml), set `webhookBody`,
+`webhookTimestamp`, and `webhookSignature` for the same exact request bytes.
+
+```powershell
+postman collection run postman/collections/provider-webhook --environment .\webhook.local.environment.json --no-report-events
+```
+
+The service correlates the provider and message ID to a stored attempt. A callback that arrives before that
+attempt is visible receives `503` with `Retry-After: 5`. Retry with the same event ID and contents and a fresh
+signature. A repeated event has no additional effect. Acknowledged stale events still get `204`.
+
+`DELIVERED` and `BOUNCED` can complete an active delivery. An `ACCEPTED` event cannot move it backwards.
+A later complaint can move `DELIVERED` to `COMPLAINED`. A late delivery event preserves `BOUNCED` and
+`COMPLAINED`. The webhook receipt records both applied and ignored authenticated events.
+
 ## Authentication (development)
 
 Same as youtube: the caller's id comes from the `X-User-Id` header (the API-gateway pattern, where the gateway

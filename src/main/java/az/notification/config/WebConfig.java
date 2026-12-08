@@ -1,14 +1,17 @@
 package az.notification.config;
 
 import az.notification.security.CurrentUserArgumentResolver;
+import az.notification.webhook.WebhookProperties;
 
 import java.util.List;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 
 import org.springframework.context.annotation.Configuration;
 import org.springframework.web.method.support.HandlerMethodArgumentResolver;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
 @Configuration
+@EnableConfigurationProperties(WebhookProperties.class)
 public class WebConfig implements WebMvcConfigurer {
 
     private final CurrentUserArgumentResolver currentUserArgumentResolver;
