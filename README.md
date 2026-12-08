@@ -57,10 +57,10 @@ using the original idempotency key. The real Order Service owns publication of `
 
 ## Provider rate limiting
 
-All worker instances share an atomic Redis token bucket per provider ID. Each simulated provider defaults to
-5,000 requests per second with a burst capacity of 100. Set `PUSH_REQUESTS_PER_SECOND`, `EMAIL_REQUESTS_PER_SECOND`
-or `SMS_REQUESTS_PER_SECOND` to adjust the refill rate. The corresponding `*_BURST_CAPACITY` sets the maximum
-burst. If two channels share a real provider account quota, use the same provider ID for both.
+All worker instances use atomic Redis token buckets. Each simulated provider has a total budget of 5,000
+requests per second and 100 burst tokens by default. Set `PUSH_REQUESTS_PER_SECOND`, `EMAIL_REQUESTS_PER_SECOND`
+or `SMS_REQUESTS_PER_SECOND` to adjust the total refill rate. The corresponding `*_BURST_CAPACITY` sets the
+total burst.
 
 An exhausted bucket pauses the affected Kafka listener and leaves the job eligible for redelivery. When Redis
 is unavailable, new sends wait for a quota decision. A provider adapter can report 429 with its `Retry-After`
@@ -72,6 +72,27 @@ Actuator metrics include `notification.provider.quota.denied`, `notification.pro
 `notification.delivery.oldest.pending` (seconds per channel from PostgreSQL). To inspect them locally, set
 `MANAGEMENT_WEB_EXPOSURE=health,info,metrics`. Kafka consumer lag measures work still queued in Kafka,
 including input events that have yet to produce delivery records.
+
+## Try SMS priority
+
+Publish a Kafka record keyed by its event ID to one of the request topics. The request body is the same for
+both topics. The topic determines the notification type.
+
+```json
+{"eventId":"4616fc5a-c91a-486b-9eed-15ea94410d12","userId":7}
+```
+
+| Request topic | Job topic | Default SMS budget |
+| --- | --- | --- |
+| `sms-otp-requested` | `sms-otp` | 3,000 requests/s and 60 burst tokens |
+| `sms-marketing-requested` | `sms-marketing` | 2,000 requests/s and 40 burst tokens, shared with order SMS |
+
+Each request topic and job topic has its own consumer group. `SMS_OTP_SHARE_PERCENT` changes the percentage
+reserved for OTP (60 by default). The two buckets always add up to the configured SMS rate and burst budget.
+An SMS provider 429 applies one shared cooldown to both buckets.
+
+An explicit enabled `('MARKETING', 'SMS')` preference is required before publishing a marketing job. OTP uses
+its own preference and defaults to enabled. The simulated provider records acceptance of each request.
 
 ## Authentication (development)
 

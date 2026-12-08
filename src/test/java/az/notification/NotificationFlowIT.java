@@ -3,6 +3,7 @@ package az.notification;
 import az.notification.delivery.Channel;
 import az.notification.delivery.DeliveryPlanning;
 import az.notification.delivery.DeliveryProcessing;
+import az.notification.delivery.NotificationType;
 import az.notification.messaging.Topics;
 import az.notification.provider.ProviderRateLimitedException;
 import az.notification.provider.SimulatedProvider;
@@ -16,6 +17,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.testcontainers.containers.GenericContainer;
@@ -35,6 +37,7 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
+import static az.notification.ratelimit.RateLimitProperties.SMS_PROVIDER;
 import static org.mockito.Mockito.doThrow;
 
 @Testcontainers
@@ -66,6 +69,8 @@ class NotificationFlowIT {
     private StringRedisTemplate redis;
     @Autowired
     private MeterRegistry metrics;
+    @Autowired
+    private KafkaListenerEndpointRegistry listeners;
 
     @Test
     void routesEnabledChannelsAndRetainsASuppressedDeliveryOnReplay() throws Exception {
@@ -101,7 +106,8 @@ class NotificationFlowIT {
         UUID deliveryId = planning.plan(UUID.randomUUID(), 2, 102).stream()
                 .filter(job -> job.channel() == Channel.EMAIL)
                 .findFirst().orElseThrow().deliveryId();
-        var call = processing.claim(deliveryId, Channel.EMAIL, "simulated-email").orElseThrow();
+        var call = processing.claim(deliveryId, Channel.EMAIL, NotificationType.ORDER_CREATED, "simulated-email")
+                .orElseThrow();
         String providerMessageId = provider.send(call.providerId(), call.idempotencyKey());
         assertThat(status(deliveryId)).isEqualTo("PROCESSING");
 
@@ -127,7 +133,7 @@ class NotificationFlowIT {
     @Test
     void concurrentWorkersShareOneBucketAndProviderCooldown() throws Exception {
         var policy = new RateLimitProperties(Map.of("shared", new RateLimitProperties.Quota(1, 5),
-                "other", new RateLimitProperties.Quota(1, 1)));
+                "other", new RateLimitProperties.Quota(1, 1), SMS_PROVIDER, new RateLimitProperties.Quota(2, 2)), 50);
         var first = new ProviderRateLimiter(redis, policy, metrics);
         var second = new ProviderRateLimiter(redis, policy, metrics);
         var calls = new ArrayList<Callable<Boolean>>();
@@ -135,7 +141,7 @@ class NotificationFlowIT {
             ProviderRateLimiter limiter = i % 2 == 0 ? first : second;
             calls.add(() -> {
                 try {
-                    limiter.requirePermit("shared");
+                    limiter.requirePermit("shared", NotificationType.ORDER_CREATED);
                     return true;
                 } catch (RateLimitDeferredException exhausted) {
                     return false;
@@ -155,8 +161,9 @@ class NotificationFlowIT {
         }
         first.defer("shared", Duration.ofSeconds(3));
         assertThat(second.defer("shared", Duration.ofMillis(100))).isGreaterThan(100);
-        assertThatThrownBy(() -> second.requirePermit("shared")).isInstanceOf(RateLimitDeferredException.class);
-        first.requirePermit("other");
+        assertThatThrownBy(() -> second.requirePermit("shared", NotificationType.ORDER_CREATED))
+                .isInstanceOf(RateLimitDeferredException.class);
+        first.requirePermit("other", NotificationType.ORDER_CREATED);
     }
 
     @Test
@@ -180,5 +187,73 @@ class NotificationFlowIT {
                 SELECT MAX(created_at) - MIN(updated_at) >= INTERVAL '1.8 seconds'
                 FROM notification_attempts WHERE delivery_id = :id
                 """).param("id", id).query(Boolean.class).single()).isTrue();
+    }
+
+    @Test
+    void otpCompletesWhileMarketingWorkWaitsInItsOwnTopic() throws Exception {
+        jdbc.sql("""
+                INSERT INTO notification_preferences (user_id, notification_type, channel, enabled)
+                VALUES (104, 'MARKETING', 'SMS', TRUE)
+                """).update();
+        UUID marketing = UUID.randomUUID();
+        UUID optedOut = UUID.randomUUID();
+        UUID otp = UUID.randomUUID();
+        var marketingWorker = listeners.getListenerContainer("notification-sms-marketing-worker");
+        assertThat(marketingWorker).isNotNull();
+        marketingWorker.pause();
+        try {
+            await().atMost(Duration.ofSeconds(15)).until(marketingWorker::isContainerPaused);
+            requestSms(Topics.SMS_MARKETING_REQUESTED, marketing, 104);
+            requestSms(Topics.SMS_MARKETING_REQUESTED, optedOut, 105);
+            await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+                assertThat(smsStatus(marketing)).isEqualTo("MARKETING:PENDING");
+                assertThat(smsStatus(optedOut)).isEqualTo("MARKETING:SUPPRESSED");
+            });
+
+            requestSms(Topics.SMS_OTP_REQUESTED, otp, 104);
+            await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
+                    assertThat(smsStatus(otp)).isEqualTo("OTP:ACCEPTED"));
+            assertThat(smsStatus(marketing)).isEqualTo("MARKETING:PENDING");
+        } finally {
+            marketingWorker.resume();
+        }
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
+                assertThat(smsStatus(marketing)).isEqualTo("MARKETING:ACCEPTED"));
+    }
+
+    @Test
+    void marketingAndOrderSmsShareCapacityWithoutUsingOtpReservation() {
+        var policy = new RateLimitProperties(Map.of(SMS_PROVIDER, new RateLimitProperties.Quota(2, 2)), 50);
+        var limiter = new ProviderRateLimiter(redis, policy, metrics);
+        String providerBucket = "notification:provider-quota:" + SMS_PROVIDER;
+        redis.delete(providerBucket);
+        try {
+            limiter.requirePermit(SMS_PROVIDER, NotificationType.MARKETING);
+            assertThatThrownBy(() -> limiter.requirePermit(SMS_PROVIDER, NotificationType.ORDER_CREATED))
+                    .isInstanceOf(RateLimitDeferredException.class);
+            limiter.requirePermit(SMS_PROVIDER, NotificationType.OTP);
+
+            limiter.defer(SMS_PROVIDER, Duration.ofSeconds(3));
+            for (NotificationType type : NotificationType.values()) {
+                assertThatThrownBy(() -> limiter.requirePermit(SMS_PROVIDER, type))
+                        .isInstanceOf(RateLimitDeferredException.class);
+            }
+        } finally {
+            redis.delete(providerBucket);
+        }
+    }
+
+    private void requestSms(String topic, UUID eventId, long userId) throws Exception {
+        String event = """
+                {"eventId":"%s","userId":%d}
+                """.formatted(eventId, userId);
+        kafka.send(topic, eventId.toString(), event).get(15, TimeUnit.SECONDS);
+    }
+
+    private String smsStatus(UUID eventId) {
+        return jdbc.sql("""
+                SELECT notification_type || ':' || status FROM notification_deliveries
+                WHERE event_id = :eventId AND channel = 'SMS'
+                """).param("eventId", eventId).query(String.class).optional().orElse("");
     }
 }
