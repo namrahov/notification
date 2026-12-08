@@ -29,18 +29,22 @@ import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
+import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
@@ -91,6 +95,8 @@ class NotificationFlowIT {
     private MeterRegistry metrics;
     @Autowired
     private KafkaListenerEndpointRegistry listeners;
+    @Autowired
+    private PlatformTransactionManager transactions;
 
     @Test
     void routesEnabledChannelsAndRetainsASuppressedDeliveryOnReplay() throws Exception {
@@ -247,6 +253,82 @@ class NotificationFlowIT {
     }
 
     @Test
+    void marketingOptOutSuppressesAnSmsAlreadyQueuedInKafka() throws Exception {
+        long userId = 110;
+        setMarketingPreference(userId, true);
+        UUID eventId = UUID.randomUUID();
+        var marketingWorker = listeners.getListenerContainer("notification-sms-marketing-worker");
+        assertThat(marketingWorker).isNotNull();
+        marketingWorker.pause();
+        try {
+            await().atMost(Duration.ofSeconds(15)).until(marketingWorker::isContainerPaused);
+            requestSms(Topics.SMS_MARKETING_REQUESTED, eventId, userId);
+            await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
+                    assertThat(smsStatus(eventId)).isEqualTo("MARKETING:PENDING"));
+            setMarketingPreference(userId, false);
+        } finally {
+            marketingWorker.resume();
+        }
+
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
+                assertThat(smsStatus(eventId)).isEqualTo("MARKETING:SUPPRESSED"));
+        UUID id = jdbc.sql("SELECT id FROM notification_deliveries WHERE event_id = :eventId")
+                .param("eventId", eventId).query(UUID.class).single();
+        assertThat(attemptStatuses(id)).isEmpty();
+        verify(provider, never()).send(SMS_PRIMARY, id);
+        verify(provider, never()).send(SMS_BACKUP, id);
+    }
+
+    @Test
+    void optedOutMarketingCanStillReconcileAnAcceptanceThatAlreadyHappened() throws Exception {
+        long userId = 111;
+        setMarketingPreference(userId, true);
+        UUID id = planMarketing(userId);
+        var job = new DeliveryJob(id, null);
+        var call = processing.claimMarketing(job, SMS_PRIMARY, true).orElseThrow();
+        provider.send(call.providerId(), call.idempotencyKey());
+        setMarketingPreference(userId, false);
+
+        kafka.send(Topics.SMS_MARKETING, id.toString(), job.encode()).get(15, TimeUnit.SECONDS);
+
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(status(id)).isEqualTo("ACCEPTED"));
+        verify(provider).send(SMS_PRIMARY, id);
+        assertThat(attemptStatuses(id)).containsExactly("ACCEPTED");
+    }
+
+    @Test
+    void optOutUpdateWaitsWhileTheProviderHandoffHoldsTheConsentLock() throws Exception {
+        long userId = 112;
+        setMarketingPreference(userId, true);
+        UUID id = planMarketing(userId);
+        var providerEntered = new CountDownLatch(1);
+        var releaseProvider = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            providerEntered.countDown();
+            if (!releaseProvider.await(10, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Test did not release the simulated provider");
+            }
+            return invocation.callRealMethod();
+        }).when(provider).send(SMS_PRIMARY, id);
+
+        kafka.send(Topics.SMS_MARKETING, id.toString(), id.toString()).get(15, TimeUnit.SECONDS);
+        try {
+            assertThat(providerEntered.await(15, TimeUnit.SECONDS)).isTrue();
+            var transaction = new TransactionTemplate(transactions);
+            assertThatThrownBy(() -> transaction.executeWithoutResult(ignored -> {
+                jdbc.sql("SET LOCAL lock_timeout = '250ms'").update();
+                setMarketingPreference(userId, false);
+            })).rootCause().isInstanceOfSatisfying(SQLException.class,
+                    cause -> assertThat(cause.getSQLState()).isEqualTo("55P03"));
+        } finally {
+            releaseProvider.countDown();
+        }
+
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(status(id)).isEqualTo("ACCEPTED"));
+        setMarketingPreference(userId, false);
+    }
+
+    @Test
     void marketingAndOrderSmsShareCapacityWithoutUsingOtpReservation() {
         var policy = new RateLimitProperties(Map.of(SMS_PRIMARY, new RateLimitProperties.Quota(2, 2)), 50);
         var limiter = new ProviderRateLimiter(redis, policy, metrics);
@@ -355,6 +437,19 @@ class NotificationFlowIT {
     private UUID planDelivery(Channel channel, long userId) {
         return planning.plan(UUID.randomUUID(), userId, userId).stream()
                 .filter(job -> job.channel() == channel).findFirst().orElseThrow().deliveryId();
+    }
+
+    private UUID planMarketing(long userId) {
+        return planning.planSms(UUID.randomUUID(), userId, NotificationType.MARKETING).getFirst().deliveryId();
+    }
+
+    private void setMarketingPreference(long userId, boolean enabled) {
+        jdbc.sql("""
+                INSERT INTO notification_preferences (user_id, notification_type, channel, enabled)
+                VALUES (:userId, 'MARKETING', 'SMS', :enabled)
+                ON CONFLICT (user_id, notification_type, channel)
+                DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = CURRENT_TIMESTAMP
+                """).param("userId", userId).param("enabled", enabled).update();
     }
 
     private List<String> attemptStatuses(UUID id) {

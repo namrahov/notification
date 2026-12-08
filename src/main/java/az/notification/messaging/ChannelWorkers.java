@@ -4,6 +4,7 @@ import az.notification.delivery.Channel;
 import az.notification.delivery.DeliveryFailure;
 import az.notification.delivery.DeliveryJob;
 import az.notification.delivery.DeliveryProcessing;
+import az.notification.delivery.MarketingConsent;
 import az.notification.delivery.NotificationType;
 import az.notification.provider.ProviderCircuitBreakers;
 import az.notification.provider.ProviderLookup;
@@ -28,13 +29,15 @@ public class ChannelWorkers {
     private final SimulatedProvider provider;
     private final ProviderRateLimiter rateLimiter;
     private final ProviderCircuitBreakers circuits;
+    private final MarketingConsent marketingConsent;
 
     public ChannelWorkers(DeliveryProcessing processing, SimulatedProvider provider, ProviderRateLimiter rateLimiter,
-                          ProviderCircuitBreakers circuits) {
+                          ProviderCircuitBreakers circuits, MarketingConsent marketingConsent) {
         this.processing = processing;
         this.provider = provider;
         this.rateLimiter = rateLimiter;
         this.circuits = circuits;
+        this.marketingConsent = marketingConsent;
     }
 
     @KafkaListener(id = "notification-push-worker", topics = Topics.PUSH)
@@ -70,8 +73,15 @@ public class ChannelWorkers {
         String providerId = selected.get();
         try {
             circuits.forProvider(providerId).executeRunnable(() -> {
-                var call = processing.claim(job, channel, type, providerId).orElseThrow(SkippedJob::new);
-                sendOrReconcile(job, call);
+                if (type == NotificationType.MARKETING) {
+                    // Claim and hand off under the consent lock. Record the provider outcome after releasing it.
+                    Runnable finish = marketingConsent.withLockedPreference(job.deliveryId(), enabled ->
+                            dispatch(job, processing.claimMarketing(job, providerId, enabled).orElseThrow(SkippedJob::new)));
+                    finish.run();
+                } else {
+                    var call = processing.claim(job, channel, type, providerId).orElseThrow(SkippedJob::new);
+                    dispatch(job, call).run();
+                }
             });
         } catch (CallNotPermittedException open) {
             processing.deferOpenCircuit(job, channel, type, circuits.openDuration());
@@ -80,23 +90,20 @@ public class ChannelWorkers {
         }
     }
 
-    private void sendOrReconcile(DeliveryJob job, DeliveryProcessing.ProviderCall call) {
+    private Runnable dispatch(DeliveryJob job, DeliveryProcessing.ProviderCall call) {
         if (call.reconcile()) {
-            reconcile(job, call);
-            return;
+            return () -> reconcile(job, call);
         }
 
         String messageId;
         try {
             messageId = provider.send(call.providerId(), call.idempotencyKey());
         } catch (ProviderNonAcceptanceException rejected) {
-            processing.confirmedNonAcceptance(job, call.attemptNumber());
-            return;
+            return () -> processing.confirmedNonAcceptance(job, call.attemptNumber());
         } catch (RuntimeException failure) {
-            recordFailure(job, call, failure);
-            return;
+            return () -> recordFailure(job, call, failure);
         }
-        processing.accepted(job, call.attemptNumber(), messageId);
+        return () -> processing.accepted(job, call.attemptNumber(), messageId);
     }
 
     private void reconcile(DeliveryJob job, DeliveryProcessing.ProviderCall call) {

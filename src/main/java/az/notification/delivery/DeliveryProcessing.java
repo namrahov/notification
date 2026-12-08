@@ -3,6 +3,7 @@ package az.notification.delivery;
 import az.notification.provider.ProviderRoutes;
 import az.notification.ratelimit.ProviderRateLimiter;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Duration;
@@ -16,13 +17,15 @@ public class DeliveryProcessing {
     private final DeliveryAttemptRepository attempts;
     private final ProviderRateLimiter rateLimiter;
     private final RetryPolicy retryPolicy;
+    private final MarketingConsent marketingConsent;
 
     public DeliveryProcessing(DeliveryRepository deliveries, DeliveryAttemptRepository attempts,
-                              ProviderRateLimiter rateLimiter, RetryPolicy retryPolicy) {
+                              ProviderRateLimiter rateLimiter, RetryPolicy retryPolicy, MarketingConsent marketingConsent) {
         this.deliveries = deliveries;
         this.attempts = attempts;
         this.rateLimiter = rateLimiter;
         this.retryPolicy = retryPolicy;
+        this.marketingConsent = marketingConsent;
     }
 
     @Transactional(readOnly = true)
@@ -41,6 +44,19 @@ public class DeliveryProcessing {
 
     @Transactional
     public Optional<ProviderCall> claim(DeliveryJob job, Channel channel, NotificationType type, String providerId) {
+        if (type == NotificationType.MARKETING) {
+            throw new IllegalArgumentException("Marketing deliveries require a consent decision");
+        }
+        return claim(job, channel, type, providerId, true);
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public Optional<ProviderCall> claimMarketing(DeliveryJob job, String providerId, boolean enabled) {
+        return claim(job, Channel.SMS, NotificationType.MARKETING, providerId, enabled);
+    }
+
+    private Optional<ProviderCall> claim(DeliveryJob job, Channel channel, NotificationType type, String providerId,
+                                        boolean sendAllowed) {
         Delivery delivery = getLockedDelivery(job.deliveryId());
         if (!matches(delivery, job, channel, type)) {
             return Optional.empty();
@@ -55,6 +71,10 @@ public class DeliveryProcessing {
             return Optional.empty();
         }
         boolean reconcile = attempt != null && attempt.needsReconciliation();
+        if (!reconcile && !sendAllowed) {
+            delivery.changeStatus(DeliveryStatus.SUPPRESSED, now);
+            return Optional.empty();
+        }
         if (expired(delivery, now)) {
             expire(delivery, now, reconcile);
             return Optional.empty();
@@ -129,8 +149,13 @@ public class DeliveryProcessing {
         Delivery delivery = getLockedDelivery(job.deliveryId());
         if (matches(delivery, job, channel, type)) {
             DeliveryAttempt attempt = latestAttempt(delivery);
-            schedule(delivery, Instant.now(), DeliveryFailure.CIRCUIT_OPEN, minimumDelay,
-                    attempt != null && attempt.needsReconciliation());
+            boolean reconcile = attempt != null && attempt.needsReconciliation();
+            Instant now = Instant.now();
+            if (!reconcile && type == NotificationType.MARKETING && !marketingConsent.isEnabled(delivery.id())) {
+                delivery.changeStatus(DeliveryStatus.SUPPRESSED, now);
+                return;
+            }
+            schedule(delivery, now, DeliveryFailure.CIRCUIT_OPEN, minimumDelay, reconcile);
         }
     }
 
