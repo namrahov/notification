@@ -1,5 +1,6 @@
 package az.notification.delivery;
 
+import az.notification.provider.ProviderRoutes;
 import az.notification.ratelimit.ProviderRateLimiter;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -24,6 +25,20 @@ public class DeliveryProcessing {
         this.retryPolicy = retryPolicy;
     }
 
+    @Transactional(readOnly = true)
+    public Optional<String> providerFor(DeliveryJob job, Channel channel, NotificationType type, String primaryProvider) {
+        Delivery delivery = deliveries.findById(job.deliveryId())
+                .orElseThrow(() -> new IllegalArgumentException("Job refers to an unknown delivery"));
+        if (!matches(delivery, job, channel, type)) {
+            return Optional.empty();
+        }
+        if (delivery.activeProviderId() != null) {
+            return Optional.of(delivery.activeProviderId());
+        }
+        DeliveryAttempt attempt = latestAttempt(delivery);
+        return Optional.of(attempt == null ? primaryProvider : attempt.providerId());
+    }
+
     @Transactional
     public Optional<ProviderCall> claim(DeliveryJob job, Channel channel, NotificationType type, String providerId) {
         Delivery delivery = getLockedDelivery(job.deliveryId());
@@ -32,6 +47,13 @@ public class DeliveryProcessing {
         }
         Instant now = Instant.now();
         DeliveryAttempt attempt = latestAttempt(delivery);
+        String selected = delivery.activeProviderId();
+        if (selected == null && attempt != null) {
+            selected = attempt.providerId();
+        }
+        if (selected != null && !selected.equals(providerId)) {
+            return Optional.empty();
+        }
         boolean reconcile = attempt != null && attempt.needsReconciliation();
         if (expired(delivery, now)) {
             expire(delivery, now, reconcile);
@@ -46,12 +68,23 @@ public class DeliveryProcessing {
     }
 
     @Transactional
-    public Optional<ProviderCall> retryAfterLookup(DeliveryJob job, int attemptNumber) {
+    public void confirmedNonAcceptance(DeliveryJob job, int attemptNumber) {
         Delivery delivery = getLockedDelivery(job.deliveryId());
         if (!matchesAttempt(delivery, job, attemptNumber)) {
-            return Optional.empty();
+            return;
         }
-        return start(delivery, getAttempt(delivery).providerId(), Instant.now());
+        Instant now = Instant.now();
+        DeliveryAttempt attempt = getAttempt(delivery);
+        attempt.markNotAccepted(now);
+        Optional<String> backup = ProviderRoutes.backupFor(attempt.providerId());
+        if (backup.isEmpty()) {
+            delivery.fail(now, DeliveryFailure.PROVIDER_NOT_ACCEPTED);
+            return;
+        }
+        schedule(delivery, now, DeliveryFailure.PROVIDER_NOT_ACCEPTED, Duration.ZERO, false);
+        if (delivery.status() == DeliveryStatus.RETRY_PENDING) {
+            delivery.selectProvider(backup.get());
+        }
     }
 
     @Transactional
@@ -107,6 +140,7 @@ public class DeliveryProcessing {
             return Optional.empty();
         }
         rateLimiter.requirePermit(providerId, delivery.notificationType());
+        delivery.selectProvider(providerId);
         delivery.startAttempt(now);
         DeliveryAttempt attempt = attempts.save(new DeliveryAttempt(delivery, providerId, now));
         return Optional.of(call(delivery, attempt, false));

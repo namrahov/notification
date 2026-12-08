@@ -116,6 +116,25 @@ An adapter can report a definite rejection with `ProviderRejectedException`, or 
 Actuator metrics include `notification.delivery.retry.published`, `notification.delivery.dlq.published`, and
 `notification.provider.circuit.state`. A published DLQ record also emits a warning with the delivery ID and reason.
 
+## Provider failover after an ambiguous send
+
+Email and SMS each have a primary and a backup simulated provider. After a timeout, the worker looks up the
+original request at its current provider using the original idempotency key.
+
+| Provider lookup | Worker action |
+| --- | --- |
+| `ACCEPTED` | Keep the original provider and record its message ID. |
+| `UNKNOWN` | Schedule another lookup at the same provider. |
+| `NOT_ACCEPTED` | Record proof of non-acceptance and durably schedule a send through the backup, if configured. |
+
+A missing simulated request is `UNKNOWN`. The simulator's `confirmNonAcceptance` operation records a terminal
+decision that also blocks late sends for that key. Existing acceptances are preserved. Only use `NOT_ACCEPTED`
+for an upstream provider response that guarantees the original request cannot be accepted later.
+
+The backup uses its own Redis quota and circuit breaker. SMS keeps its OTP reservation at both providers.
+The original delivery ID and attempt/age limits stay in force. Each provider deduplicates within its own
+namespace. If the outcome stays unknown until the age limit, the delivery goes to `notification-dlq`.
+
 ## Authentication (development)
 
 Same as youtube: the caller's id comes from the `X-User-Id` header (the API-gateway pattern, where the gateway

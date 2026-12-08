@@ -9,9 +9,12 @@ import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
-import static az.notification.ratelimit.RateLimitProperties.SMS_PROVIDER;
+import static az.notification.provider.ProviderRoutes.SMS_BACKUP;
+import static az.notification.provider.ProviderRoutes.SMS_PRIMARY;
 
 @Component
 public class ProviderRateLimiter {
@@ -21,20 +24,20 @@ public class ProviderRateLimiter {
     private final StringRedisTemplate redis;
     private final RateLimitProperties properties;
     private final MeterRegistry metrics;
-    private final Quota smsOtp;
-    private final Quota smsStandard;
-    private final long smsBucketTtl;
+    private final Map<String, SmsBudget> smsBudgets;
 
     public ProviderRateLimiter(StringRedisTemplate redis, RateLimitProperties properties, MeterRegistry metrics) {
         this.redis = redis;
         this.properties = properties;
         this.metrics = metrics;
-        Quota sms = properties.providers().get(SMS_PROVIDER);
-        int share = properties.smsOtpSharePercent();
-        smsOtp = new Quota(reserved(sms.requestsPerSecond(), share), reserved(sms.burstCapacity(), share));
-        smsStandard = new Quota(sms.requestsPerSecond() - smsOtp.requestsPerSecond(),
-                sms.burstCapacity() - smsOtp.burstCapacity());
-        smsBucketTtl = Math.max(bucketTtl(smsOtp), bucketTtl(smsStandard));
+        var budgets = new HashMap<String, SmsBudget>();
+        for (String id : List.of(SMS_PRIMARY, SMS_BACKUP)) {
+            Quota total = properties.providers().get(id);
+            if (total != null) {
+                budgets.put(id, smsBudget(total, properties.smsOtpSharePercent()));
+            }
+        }
+        smsBudgets = Map.copyOf(budgets);
     }
 
     public void requirePermit(String providerId, NotificationType type) {
@@ -52,16 +55,16 @@ public class ProviderRateLimiter {
     }
 
     private long execute(String providerId, NotificationType type, long cooldownMillis) {
-        boolean sms = SMS_PROVIDER.equals(providerId);
-        boolean otp = sms && type == NotificationType.OTP;
-        Quota quota = sms ? (otp ? smsOtp : smsStandard) : properties.providers().get(providerId);
+        SmsBudget sms = smsBudgets.get(providerId);
+        boolean otp = sms != null && type == NotificationType.OTP;
+        Quota quota = sms == null ? properties.providers().get(providerId) : sms.forLane(otp);
         if (quota == null) {
             throw new IllegalStateException("Missing rate limit for provider " + providerId);
         }
         Long wait = redis.execute(TOKEN_BUCKET, List.of("notification:provider-quota:" + providerId),
                 Integer.toString(quota.requestsPerSecond()), Integer.toString(quota.burstCapacity()),
                 Long.toString(cooldownMillis), otp ? "otp:" : "",
-                Long.toString(sms ? smsBucketTtl : bucketTtl(quota)));
+                Long.toString(sms == null ? bucketTtl(quota) : sms.ttl()));
         if (wait == null) {
             throw new IllegalStateException("Redis returned no rate-limit decision");
         }
@@ -72,7 +75,20 @@ public class ProviderRateLimiter {
         return (int) Math.clamp((long) total * percent / 100, 1, total - 1);
     }
 
+    private static SmsBudget smsBudget(Quota total, int share) {
+        var otp = new Quota(reserved(total.requestsPerSecond(), share), reserved(total.burstCapacity(), share));
+        var standard = new Quota(total.requestsPerSecond() - otp.requestsPerSecond(),
+                total.burstCapacity() - otp.burstCapacity());
+        return new SmsBudget(otp, standard, Math.max(bucketTtl(otp), bucketTtl(standard)));
+    }
+
     private static long bucketTtl(Quota quota) {
         return Math.max(1000, Math.ceilDiv(quota.burstCapacity() * 1000L, quota.requestsPerSecond()));
+    }
+
+    private record SmsBudget(Quota otp, Quota standard, long ttl) {
+        Quota forLane(boolean otpLane) {
+            return otpLane ? otp : standard;
+        }
     }
 }

@@ -7,11 +7,13 @@ import az.notification.delivery.DeliveryProcessing;
 import az.notification.delivery.NotificationType;
 import az.notification.delivery.RetryProperties;
 import az.notification.provider.ProviderCircuitBreakers;
+import az.notification.provider.ProviderLookup;
 import az.notification.provider.ProviderRateLimitedException;
 import az.notification.provider.SimulatedProvider;
 import az.notification.ratelimit.ProviderRateLimiter;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
@@ -37,11 +39,17 @@ class ChannelWorkersTest {
             new RetryProperties(2, 60000, 100, 500, 30000, 1), new SimpleMeterRegistry());
     private final ChannelWorkers worker = new ChannelWorkers(processing, provider, limiter, circuits);
 
+    @BeforeEach
+    void selectsThePersistedProvider() {
+        when(processing.providerFor(job, Channel.EMAIL, NotificationType.ORDER_CREATED, EMAIL_PROVIDER))
+                .thenReturn(Optional.of(EMAIL_PROVIDER));
+    }
+
     @Test
     void reconcilesAnAcceptanceWithoutSendingAgain() {
         when(processing.claim(job, Channel.EMAIL, NotificationType.ORDER_CREATED, EMAIL_PROVIDER))
                 .thenReturn(Optional.of(new DeliveryProcessing.ProviderCall(EMAIL_PROVIDER, deliveryId, 1, true)));
-        when(provider.findAcceptance(EMAIL_PROVIDER, deliveryId)).thenReturn(Optional.of("provider-message"));
+        when(provider.findAcceptance(EMAIL_PROVIDER, deliveryId)).thenReturn(new ProviderLookup.Accepted("provider-message"));
 
         worker.sendEmail(deliveryId.toString());
 
@@ -62,6 +70,8 @@ class ChannelWorkersTest {
         assertThat(circuits.forProvider("simulated-push").getState()).isEqualTo(CircuitBreaker.State.CLOSED);
 
         var nextJob = new DeliveryJob(UUID.randomUUID(), null);
+        when(processing.providerFor(nextJob, Channel.EMAIL, NotificationType.ORDER_CREATED, EMAIL_PROVIDER))
+                .thenReturn(Optional.of(EMAIL_PROVIDER));
         worker.sendEmail(nextJob.encode());
         verify(processing).deferOpenCircuit(nextJob, Channel.EMAIL, NotificationType.ORDER_CREATED, Duration.ofSeconds(30));
         verify(processing, never()).claim(nextJob, Channel.EMAIL, NotificationType.ORDER_CREATED, EMAIL_PROVIDER);
@@ -96,5 +106,18 @@ class ChannelWorkersTest {
         breaker.onSuccess(0, java.util.concurrent.TimeUnit.MILLISECONDS);
         breaker.onSuccess(0, java.util.concurrent.TimeUnit.MILLISECONDS);
         assertThat(breaker.getState()).isEqualTo(CircuitBreaker.State.CLOSED);
+    }
+
+    @Test
+    void inconclusiveLookupSchedulesAnotherLookupWithoutSending() {
+        when(processing.claim(job, Channel.EMAIL, NotificationType.ORDER_CREATED, EMAIL_PROVIDER))
+                .thenReturn(Optional.of(new DeliveryProcessing.ProviderCall(EMAIL_PROVIDER, deliveryId, 1, true)));
+        when(provider.findAcceptance(EMAIL_PROVIDER, deliveryId)).thenReturn(new ProviderLookup.Unknown());
+
+        worker.sendEmail(job.encode());
+
+        verify(processing).recordFailure(job, 1, DeliveryFailure.OUTCOME_UNKNOWN, Duration.ZERO);
+        verify(processing, never()).confirmedNonAcceptance(job, 1);
+        verify(provider, never()).send(EMAIL_PROVIDER, deliveryId);
     }
 }
