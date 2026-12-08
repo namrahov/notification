@@ -18,13 +18,41 @@ Stack: Java 26, Gradle, Spring Boot 4.1, JPA, PostgreSQL, Liquibase (same as `..
 - Create the database: `CREATE DATABASE notification;` on `localhost:5433`.
 - Set `DB_PASSWORD` (and optionally `DB_URL`, `DB_USERNAME`) in the terminal or IntelliJ run configuration —
   see `.env.example`. No password is stored in the project.
+- Start a Kafka broker on `localhost:9092` or set `KAFKA_BOOTSTRAP_SERVERS`.
 - The app listens on port `8083` (`SERVER_PORT`), so it can run next to twitter (`8080`), whatsapp (`8081`)
   and youtube (`8082`).
 
 ```
 ./gradlew bootRun
 ./gradlew test
+./gradlew integrationTest
 ```
+
+The integration tests use Testcontainers and require a running Docker engine.
+
+## Try the notification flow
+
+Publish this JSON as a Kafka record on `order-created`. Use the event ID as the Kafka key.
+
+```json
+{"eventId":"f9e93a33-04e5-4df6-b1ec-7b17f9d09039","orderId":42,"userId":7}
+```
+
+The orchestrator creates one delivery per channel and publishes jobs for enabled channels. Missing preferences
+default to enabled for `ORDER_CREATED`. To suppress SMS for this user, run this before publishing the event.
+
+```sql
+INSERT INTO notification_preferences (user_id, notification_type, channel, enabled)
+VALUES (7, 'ORDER_CREATED', 'SMS', FALSE)
+ON CONFLICT (user_id, notification_type, channel)
+DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = CURRENT_TIMESTAMP;
+```
+
+Push, Email and SMS workers use a simulated provider. Each successful request reaches `ACCEPTED`; final user
+delivery requires a provider confirmation. The `notification_deliveries` and `notification_attempts` tables
+show the stored state. Replaying the same event reuses the original deliveries and their routing decisions.
+If a worker loses a response or stops before recording acceptance, the replay checks the simulated provider
+using the original idempotency key. The real Order Service owns publication of `OrderCreated` from its outbox.
 
 ## Authentication (development)
 
