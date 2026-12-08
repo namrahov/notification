@@ -2,10 +2,10 @@ spring:
   application:
     name: notification-system
   datasource:
-    url: ${DB_URL:jdbc:postgresql://localhost:5433/notification}
-    username: ${DB_USERNAME:postgres}
+    url: jdbc:postgresql://localhost:5433/notification
+    username: postgres
     # No default: the password comes only from the environment / IntelliJ run configuration (see .env.example).
-    password: ${DB_PASSWORD}
+    password: Genius33Frozen
     hikari:
       maximum-pool-size: 10
   jpa:
