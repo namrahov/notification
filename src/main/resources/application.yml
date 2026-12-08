@@ -2,12 +2,18 @@ spring:
   application:
     name: notification-system
   datasource:
-    url: jdbc:postgresql://localhost:5433/notification
-    username: postgres
+    url: ${DB_URL:jdbc:postgresql://localhost:5433/notification}
+    username: ${DB_USERNAME:postgres}
     # No default: the password comes only from the environment / IntelliJ run configuration (see .env.example).
     password: Genius33Frozen
     hikari:
       maximum-pool-size: 10
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      connect-timeout: 500ms
+      timeout: 500ms
   jpa:
     open-in-view: false
     hibernate:
@@ -42,7 +48,20 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: ${MANAGEMENT_WEB_EXPOSURE:health,info}
   endpoint:
     health:
       show-details: never
+
+notification:
+  rate-limits:
+    providers:
+      simulated-push:
+        requests-per-second: ${PUSH_REQUESTS_PER_SECOND:5000}
+        burst-capacity: ${PUSH_BURST_CAPACITY:100}
+      simulated-email:
+        requests-per-second: ${EMAIL_REQUESTS_PER_SECOND:5000}
+        burst-capacity: ${EMAIL_BURST_CAPACITY:100}
+      simulated-sms:
+        requests-per-second: ${SMS_REQUESTS_PER_SECOND:5000}
+        burst-capacity: ${SMS_BURST_CAPACITY:100}
