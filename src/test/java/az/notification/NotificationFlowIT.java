@@ -7,6 +7,7 @@ import az.notification.delivery.DeliveryPlanning;
 import az.notification.delivery.DeliveryProcessing;
 import az.notification.delivery.NotificationType;
 import az.notification.messaging.Topics;
+import az.notification.preference.PreferenceCache;
 import az.notification.provider.ProviderLookup;
 import az.notification.provider.ProviderNonAcceptanceException;
 import az.notification.provider.ProviderRateLimitedException;
@@ -23,7 +24,9 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
@@ -55,8 +58,12 @@ import static az.notification.provider.ProviderRoutes.EMAIL_BACKUP;
 import static az.notification.provider.ProviderRoutes.EMAIL_PRIMARY;
 import static az.notification.provider.ProviderRoutes.SMS_BACKUP;
 import static az.notification.provider.ProviderRoutes.SMS_PRIMARY;
+import static org.mockito.Mockito.any;
+import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
@@ -89,8 +96,10 @@ class NotificationFlowIT {
     private DeliveryProcessing processing;
     @MockitoSpyBean
     private SimulatedProvider provider;
-    @Autowired
+    @MockitoSpyBean
     private StringRedisTemplate redis;
+    @Autowired
+    private PreferenceCache preferenceCache;
     @Autowired
     private MeterRegistry metrics;
     @Autowired
@@ -280,6 +289,110 @@ class NotificationFlowIT {
     }
 
     @Test
+    void staleCachedOptInCannotAuthorizePlanningOrSendingAfterOptOut() throws Exception {
+        long userId = 113;
+        var key = marketingCacheKey(userId);
+        setMarketingPreference(userId, true);
+        UUID id = planMarketing(userId);
+        var cachedOptIn = preferenceCache.read(key).orElseThrow();
+        assertThat(cachedOptIn.enabled()).isTrue();
+
+        new TransactionTemplate(transactions).executeWithoutResult(status -> {
+            setMarketingPreference(userId, false);
+            jdbc.sql("""
+                    UPDATE notification_preference_invalidations SET available_at = CURRENT_TIMESTAMP + INTERVAL '1 minute'
+                    WHERE user_id = :userId AND revision > :cachedRevision
+                    """).param("userId", userId).param("cachedRevision", cachedOptIn.revision()).update();
+        });
+        assertThat(preferenceCache.read(key)).contains(cachedOptIn);
+
+        kafka.send(Topics.SMS_MARKETING, id.toString(), id.toString()).get(15, TimeUnit.SECONDS);
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(status(id)).isEqualTo("SUPPRESSED"));
+        verify(provider, never()).send(SMS_PRIMARY, id);
+
+        assertThat(preferenceCache.read(key)).contains(cachedOptIn);
+        assertThat(planning.planSms(UUID.randomUUID(), userId, NotificationType.MARKETING)).isEmpty();
+        assertThat(preferenceCache.read(key)).hasValueSatisfying(snapshot -> {
+            assertThat(snapshot.revision()).isGreaterThan(cachedOptIn.revision());
+            assertThat(snapshot.enabled()).isFalse();
+        });
+    }
+
+    @Test
+    void deletionInvalidationSurvivesRedisFailureAndBlocksADelayedFill() {
+        long userId = 114;
+        var key = marketingCacheKey(userId);
+        var redisKeys = List.of("notification:preference:" + userId + ":MARKETING:SMS");
+        setMarketingPreference(userId, true);
+        planMarketing(userId);
+        var oldSnapshot = preferenceCache.read(key).orElseThrow();
+        doThrow(new RedisConnectionFailureException("simulated invalidation failure")).when(redis)
+                .execute(any(RedisScript.class), eq(redisKeys), anyString(), eq(""), anyString());
+        long revision;
+        try {
+            revision = new TransactionTemplate(transactions).execute(status -> {
+                jdbc.sql("DELETE FROM notification_preferences WHERE user_id = :id AND notification_type = 'MARKETING'")
+                        .param("id", userId).update();
+                return jdbc.sql("SELECT MAX(revision) FROM notification_preference_invalidations WHERE user_id = :id")
+                        .param("id", userId).query(Long.class).single();
+            });
+            await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(jdbc.sql("""
+                    SELECT available_at > CURRENT_TIMESTAMP FROM notification_preference_invalidations WHERE revision = :revision
+                    """).param("revision", revision).query(Boolean.class).single()).isTrue());
+            assertThat(preferenceCache.read(key)).contains(oldSnapshot);
+        } finally {
+            doCallRealMethod().when(redis)
+                    .execute(any(RedisScript.class), eq(redisKeys), anyString(), eq(""), anyString());
+        }
+
+        jdbc.sql("UPDATE notification_preference_invalidations SET available_at = CURRENT_TIMESTAMP WHERE revision = :revision")
+                .param("revision", revision).update();
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(jdbc.sql("""
+                SELECT COUNT(*) FROM notification_preference_invalidations WHERE revision = :revision
+                """).param("revision", revision).query(Integer.class).single()).isZero());
+        new TransactionTemplate(transactions).executeWithoutResult(status -> preferenceCache.rememberAfterCommit(key, oldSnapshot));
+        assertThat(preferenceCache.read(key)).isEmpty();
+        assertThat(redis.opsForHash().get(redisKeys.getFirst(), "revision")).isEqualTo(Long.toString(revision));
+    }
+
+    @Test
+    void redisReadFailureFallsBackToPostgres() {
+        long userId = 115;
+        setMarketingPreference(userId, true);
+        doThrow(new RedisConnectionFailureException("simulated cache outage")).when(redis).opsForHash();
+        try {
+            assertThat(planning.planSms(UUID.randomUUID(), userId, NotificationType.MARKETING)).hasSize(1);
+            setMarketingPreference(userId, false);
+            assertThat(planning.planSms(UUID.randomUUID(), userId, NotificationType.MARKETING)).isEmpty();
+        } finally {
+            doCallRealMethod().when(redis).opsForHash();
+        }
+    }
+
+    @Test
+    void rolledBackPreferenceChangeLeavesTheCommittedCacheAndOutboxAlone() {
+        long userId = 116;
+        setMarketingPreference(userId, true);
+        planMarketing(userId);
+        var key = marketingCacheKey(userId);
+        var committed = preferenceCache.read(key).orElseThrow();
+
+        long rolledBackRevision = new TransactionTemplate(transactions).execute(status -> {
+            setMarketingPreference(userId, false);
+            long revision = jdbc.sql("SELECT revision FROM notification_preferences WHERE user_id = :id")
+                    .param("id", userId).query(Long.class).single();
+            status.setRollbackOnly();
+            return revision;
+        });
+
+        assertThat(rolledBackRevision).isGreaterThan(committed.revision());
+        assertThat(jdbc.sql("SELECT COUNT(*) FROM notification_preference_invalidations WHERE revision = :revision")
+                .param("revision", rolledBackRevision).query(Integer.class).single()).isZero();
+        assertThat(preferenceCache.read(key)).contains(committed);
+        assertThat(planning.planSms(UUID.randomUUID(), userId, NotificationType.MARKETING)).hasSize(1);
+    }
+
+    @Test
     void optedOutMarketingCanStillReconcileAnAcceptanceThatAlreadyHappened() throws Exception {
         long userId = 111;
         setMarketingPreference(userId, true);
@@ -441,6 +554,10 @@ class NotificationFlowIT {
 
     private UUID planMarketing(long userId) {
         return planning.planSms(UUID.randomUUID(), userId, NotificationType.MARKETING).getFirst().deliveryId();
+    }
+
+    private PreferenceCache.Key marketingCacheKey(long userId) {
+        return new PreferenceCache.Key(userId, NotificationType.MARKETING.name(), Channel.SMS.name());
     }
 
     private void setMarketingPreference(long userId, boolean enabled) {

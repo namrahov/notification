@@ -15,3 +15,6 @@ databaseChangeLog:
   - include:
       file: changes/005-add-provider-failover.sql
       relativeToChangelogFile: true
+  - include:
+      file: changes/006-add-preference-cache.sql
+      relativeToChangelogFile: true
