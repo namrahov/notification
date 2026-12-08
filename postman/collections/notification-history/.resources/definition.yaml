@@ -1,0 +1,4 @@
+$kind: collection
+name: Notification history
+variables:
+  baseUrl: 'http://localhost:8083'
